@@ -10,27 +10,33 @@ final class MicCapture {
     private var framer = PCMFramer()
     private var pending: [Data] = []
     private var active = true
+    private var taps = 0, converted = 0, failures = 0, dropped = 0
     init?(input: AVAudioFormat) {
         guard let dest = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
               let conversion = AVAudioConverter(from: input, to: dest) else { return nil }
         target = dest; converter = conversion
     }
     func feed(_ buffer: AVAudioPCMBuffer) {
-        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(ceil(Double(buffer.frameLength)*16000/buffer.format.sampleRate)+64)) else { return }
+        lock.lock(); taps += 1; lock.unlock()
+        guard buffer.frameLength > 0,buffer.format.sampleRate > 0, let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(ceil(Double(buffer.frameLength)*16000/buffer.format.sampleRate)+64)) else { lock.lock(); failures += 1; lock.unlock(); return }
         var supplied = false
         var error: NSError?
         let status = converter.convert(to: out, error: &error) { _, state in
             if supplied { state.pointee = .noDataNow; return nil }
             supplied = true; state.pointee = .haveData; return buffer
         }
-        guard error == nil, status != .error, let ptr = out.int16ChannelData?[0], out.frameLength > 0 else { return }
+        guard error == nil, status != .error, let ptr = out.int16ChannelData?[0], out.frameLength > 0 else { lock.lock(); failures += 1; lock.unlock(); return }
         let data = Data(bytes: ptr, count: Int(out.frameLength)*2)
         lock.lock(); defer { lock.unlock() }
-        guard active else { return }
+        guard active else { return }; converted += Int(out.frameLength)
         for block in framer.append(data) {
-            if pending.count >= 10 { pending.removeFirst() }
+            if pending.count >= 10 { pending.removeFirst(); dropped += 1 }
             pending.append(block)
         }
+    }
+    func report() -> String {
+        lock.lock(); defer { lock.unlock() }
+        return "麦克风回调 \(taps) · 已转换 \(converted*1000/16000) ms · 转换无数据/失败 \(failures) · 输入积压丢帧 \(dropped)"
     }
     func drain() -> [Data] {
         lock.lock(); defer { lock.unlock() }
@@ -51,6 +57,7 @@ final class MicCapture {
     var effectLatencyMs: Int { Int((timePitch?.latency ?? 0)*1000) }
     private var mic: MicCapture?
     var micActive: Bool { mic != nil }
+    var micReport: String { mic?.report() ?? "麦克风未启用" }
     var routeLabel: String {
         let session = AVAudioSession.sharedInstance()
         return session.currentRoute.outputs.map { $0.portName }.joined(separator: ", ") + " / \(session.outputNumberOfChannels)ch"
@@ -68,7 +75,9 @@ final class MicCapture {
         let session = AVAudioSession.sharedInstance()
         if microphone {
             if speaker {
-                try session.setCategory(.playAndRecord, mode:.voiceChat, options:[.defaultToSpeaker])
+                // Reuse the known-working raw microphone capture path.
+                // Speaker echo is prevented by the app's half-duplex playback gate.
+                try session.setCategory(.playAndRecord, mode:.default, options:[.defaultToSpeaker])
             } else {
                 try session.setCategory(.playAndRecord, mode:.default, options:[.allowBluetoothA2DP])
             }
@@ -78,33 +87,26 @@ final class MicCapture {
         // This is a preference, not a guaranteed Bluetooth latency. Unsupported routes keep their defaults.
         try? session.setPreferredIOBufferDuration(0.01)
         try session.setActive(true)
-        if speaker { try session.overrideOutputAudioPort(.speaker) }
-        else if microphone { try? session.overrideOutputAudioPort(.none) }
         if microphone, let input = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
             try session.setPreferredInput(input)
         }
+        if speaker { try session.overrideOutputAudioPort(.speaker) }
+        else if microphone { try? session.overrideOutputAudioPort(.none) }
         if requireStereo && session.maximumOutputNumberOfChannels >= 2 {
             try? session.setPreferredOutputNumberOfChannels(2)
         }
         if requireStereo && !stereoHeadphones { stop(clearOutput:!preserveOutput); throw LiveIssue.message("未检测到双声道耳机；请连接立体声耳机或选择双耳同声") }
         if microphone && !builtInMic { stop(clearOutput:!preserveOutput); throw LiveIssue.message("手机内置麦克风不可用，请断开耳机麦克风通话模式") }
         if requireHeadphones && !externalOutput { stop(clearOutput:!preserveOutput); throw LiveIssue.message("未检测到耳机输出，请在控制中心选择耳机") }
-        if speaker { try engine.inputNode.setVoiceProcessingEnabled(true) }
-        let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 2)!
-        let ring = output
-        let node = AVAudioSourceNode(format: format) { _, _, frames, buffers in
-            let list = UnsafeMutableAudioBufferListPointer(buffers)
-            guard list.count == 2, let l = list[0].mData?.assumingMemoryBound(to: Float.self),
-                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else {
-                for b in list { if let ptr = b.mData { memset(ptr,0,Int(b.mDataByteSize)) } }
-                return noErr
-            }
-            ring.render(left: l, right: r, frames: Int(frames))
-            return noErr
+        let outputChannels: AVAudioChannelCount = speaker || external || !microphone && !requireStereo ? 1 : 2
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: outputChannels) else {
+            throw LiveIssue.message("译音输出格式初始化失败")
         }
+        let node = Self.makeSource(output:output, format:format)
         source = node
         engine.attach(node)
-        if catchUp {
+        // Optional time stretching is kept off the speaker/voice-processing and broadcast paths.
+        if catchUp && !speaker && !external && outputChannels == 2 {
             let pitch = AVAudioUnitTimePitch()
             pitch.pitch = 0; pitch.rate = 1
             timePitch = pitch; engine.attach(pitch)
@@ -124,7 +126,29 @@ final class MicCapture {
         catch { stop(clearOutput:!preserveOutput); throw LiveIssue.message("音频引擎启动失败") }
         if requireStereo && !stereoHeadphones { stop(clearOutput:!preserveOutput); throw LiveIssue.message("当前输出退化为非立体声") }
         if microphone && !builtInMic { stop(clearOutput:!preserveOutput); throw LiveIssue.message("内置麦克风路由切换失败") }
+        if speaker && !session.currentRoute.outputs.contains(where:{$0.portType == .builtInSpeaker}) {
+            stop(clearOutput:!preserveOutput); throw LiveIssue.message("系统未将声音路由到扬声器")
+        }
         if requireHeadphones && !externalOutput { stop(clearOutput:!preserveOutput); throw LiveIssue.message("耳机输出路由失效") }
+    }
+    static func makeSource(output ring:StereoQueue, format:AVAudioFormat) -> AVAudioSourceNode {
+        let outputChannels = format.channelCount
+        let node = AVAudioSourceNode(format: format) { _, _, frames, buffers in
+            let list = UnsafeMutableAudioBufferListPointer(buffers)
+            if outputChannels == 1, list.count == 1,
+               let dest = list[0].mData?.assumingMemoryBound(to: Float.self) {
+                ring.renderMono(dest,frames:Int(frames))
+                return noErr
+            }
+            guard list.count == 2, let l = list[0].mData?.assumingMemoryBound(to: Float.self),
+                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else {
+                for b in list { if let ptr = b.mData { memset(ptr,0,Int(b.mDataByteSize)) } }
+                return noErr
+            }
+            ring.render(left: l, right: r, frames: Int(frames))
+            return noErr
+        }
+        return node
     }
     func drain() -> [Data] { mic?.drain() ?? [] }
     func updateRate(enabled: Bool, queued: [Int]) {

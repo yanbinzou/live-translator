@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 @testable import LiveTranslator
 
 final class ProtocolTests: XCTestCase {
@@ -35,6 +36,70 @@ final class ProtocolTests: XCTestCase {
             ring.render(left:lp.baseAddress!,right:rp.baseAddress!,frames:1)
         }}
         XCTAssertEqual(l,r); XCTAssertEqual(l[0],Float(3)/32768)
+    }
+    @MainActor func testSpeakerAlwaysConnectsBothDirections() async {
+        for direction in Translator.Direction.allCases {
+            XCTAssertEqual(Translator.channels(for:.speaker,direction:direction),[0,1])
+            XCTAssertEqual(Translator.channels(for:.external,direction:direction),[0])
+        }
+        XCTAssertEqual(Translator.channels(for:.conversation,direction:.left),[0])
+        XCTAssertEqual(Translator.channels(for:.conversation,direction:.right),[1])
+    }
+    func testMonoOutputAndEchoGuardUsesActualAudibleSamples() {
+        let ring=StereoQueue()
+        ring.controls(l:1,r:1,swap:false,left:true,right:true,mono:true)
+        ring.enqueue(Data([0,0]),channel:0)
+        var samples=[Float](repeating:0,count:1)
+        samples.withUnsafeMutableBufferPointer { ring.renderMono($0.baseAddress!,frames:1) }
+        XCTAssertFalse(ring.recentlyAudible())
+        XCTAssertNil(ring.snapshot().firstRender[0])
+        ring.enqueue(Data([232,3]),channel:1)
+        ring.noteInterruption(1)
+        XCTAssertEqual(ring.snapshot().queued,[0,1]) // interruption does not discard received translation PCM
+        samples.withUnsafeMutableBufferPointer { ring.renderMono($0.baseAddress!,frames:1) }
+        XCTAssertEqual(samples[0],Float(1000)/32768,accuracy:0.00001)
+        XCTAssertTrue(ring.recentlyAudible())
+        XCTAssertFalse(ring.recentlyAudible(now:DispatchTime.now().uptimeNanoseconds+1_000_000_000))
+    }
+    @MainActor func testSpeakerAudioSourceActualAVAudioEngineRender() async throws {
+        let ring=StereoQueue()
+        let frameCount:AVAudioFrameCount=512
+        let fmt=AVAudioFormat(standardFormatWithSampleRate:24000,channels:1)!
+        let engine=AVAudioEngine()
+        let source=AudioIO.makeSource(output:ring,format:fmt)
+        engine.attach(source)
+        engine.connect(source,to:engine.mainMixerNode,format:fmt)
+        try engine.enableManualRenderingMode(.offline,format:fmt,maximumFrameCount:frameCount)
+        defer { engine.stop(); engine.disableManualRenderingMode() }
+        ring.controls(l:1,r:1,swap:false,left:true,right:true,mono:true)
+        ring.enqueue(Data(repeating:0,count:1024),channel:0)
+        var pcm=Data()
+        for _ in 0..<4096 { pcm.append(contentsOf:[232,3]) }
+        ring.enqueue(pcm,channel:1)
+        try engine.start()
+        let output=AVAudioPCMBuffer(pcmFormat:fmt,frameCapacity:frameCount)!
+        var peak:Float=0
+        for _ in 0..<5 {
+            let status=try engine.renderOffline(frameCount,to:output)
+            if status == .success,let ptr=output.floatChannelData?[0] {
+                for i in 0..<Int(output.frameLength) { peak=max(peak,abs(ptr[i])) }
+            }
+        }
+        XCTAssertGreaterThan(peak,0.01)
+        XCTAssertNotNil(ring.snapshot().firstRender[1])
+    }
+    func testMicrophoneConverterProducesFramedPCMFromActualAVAudioBuffer() throws {
+        let format=AVAudioFormat(standardFormatWithSampleRate:48000,channels:1)!
+        let input=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:4800)!
+        input.frameLength=4800
+        let data=try XCTUnwrap(input.floatChannelData?[0])
+        for i in 0..<4800 { data[i]=0.1 }
+        let mic=try XCTUnwrap(MicCapture(input:format))
+        mic.feed(input);mic.feed(input);mic.feed(input)
+        let blocks=mic.drain()
+        XCTAssertGreaterThanOrEqual(blocks.count,1)
+        XCTAssertTrue(blocks.allSatisfy{$0.count==3200})
+        XCTAssertTrue(blocks.contains{ $0.contains(where:{$0 != 0}) })
     }
     func testStreamingCaptionSegmentationAndIdleFlush() {
         var track=CaptionTrack()
@@ -96,7 +161,7 @@ final class ProtocolTests: XCTestCase {
     }
     func testRenderTimingAndOverflowSnapshot() {
         let ring = StereoQueue()
-        ring.enqueue(Data([1,0]),channel:1)
+        ring.enqueue(Data([232,3]),channel:1)
         XCTAssertEqual(ring.snapshot().queued,[0,1])
         XCTAssertNil(ring.snapshot().firstRender[1])
         var l=[Float](repeating:0,count:1),r=l
@@ -105,7 +170,7 @@ final class ProtocolTests: XCTestCase {
         }}
         XCTAssertNotNil(ring.snapshot().firstRender[1])
         XCTAssertNil(ring.snapshot().firstRender[0])
-        ring.enqueue(Data(repeating:0,count:96002),channel:0)
+        ring.enqueue(Data(repeating:0,count:288002),channel:0)
         XCTAssertEqual(ring.snapshot().dropped[0],1)
         ring.resetTiming()
         XCTAssertNil(ring.snapshot().firstRender[1])

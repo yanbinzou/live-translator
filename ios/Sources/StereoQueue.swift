@@ -3,7 +3,7 @@ import Foundation
 // Fixed-size per-channel ring. Callback uses try-lock to avoid blocking realtime rendering.
 final class StereoQueue {
     private let lock = NSLock()
-    private var samples = [Array(repeating: Float(0), count: 48000), Array(repeating: Float(0), count: 48000)]
+    private var samples = [Array(repeating: Float(0), count: 144000), Array(repeating: Float(0), count: 144000)]
     private var head = [0,0], count = [0,0]
     private var gains: [Float] = [1,1]
     private var swapped = false
@@ -11,6 +11,8 @@ final class StereoQueue {
     private var mono = false
     private var firstRender: [UInt64?] = [nil, nil]
     private var dropped = [0,0]
+    private var received = [0,0], audible = [0,0], interruptions = [0,0]
+    private var lastAudible: UInt64?
     struct Snapshot {
         let queued: [Int]
         let firstRender: [UInt64?]
@@ -18,11 +20,27 @@ final class StereoQueue {
     }
     func resetTiming() {
         lock.lock(); defer { lock.unlock() }
-        firstRender = [nil,nil]; dropped = [0,0]
+        firstRender = [nil,nil]; dropped = [0,0]; received = [0,0]; audible = [0,0]; interruptions = [0,0]; lastAudible=nil
     }
     func snapshot() -> Snapshot {
         lock.lock(); defer { lock.unlock() }
         return Snapshot(queued: count, firstRender: firstRender, dropped: dropped)
+    }
+    func metrics() -> String {
+        lock.lock(); defer { lock.unlock() }
+        return (0..<2).map { i in
+            "\(i == 0 ? "我的译文" : "对方译文")：返回 PCM \(received[i]*1000/24000) ms · 非静音渲染 \(audible[i]*1000/24000) ms · 服务端中断 \(interruptions[i]) 次"
+        }.joined(separator:"\n")
+    }
+    func recentlyAudible(now:UInt64=DispatchTime.now().uptimeNanoseconds, tailMs:UInt64=450) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let last=lastAudible,now>=last else { return false }
+        return now-last <= tailMs*1_000_000
+    }
+    func noteInterruption(_ channel: Int) {
+        guard (0..<2).contains(channel) else { return }
+        lock.lock(); defer { lock.unlock() }
+        interruptions[channel] += 1
     }
     func controls(l: Float, r: Float, swap: Bool, left: Bool, right: Bool, mono: Bool) {
         lock.lock(); defer { lock.unlock() }
@@ -31,6 +49,7 @@ final class StereoQueue {
     func enqueue(_ data: Data, channel: Int) {
         guard channel == 0 || channel == 1 else { return }
         lock.lock(); defer { lock.unlock() }
+        received[channel] += data.count / 2
         guard enabled[channel] else { return }
         let n = samples[channel].count
         data.withUnsafeBytes { bytes in
@@ -44,28 +63,41 @@ final class StereoQueue {
     }
     func clear(channel: Int? = nil) {
         lock.lock(); defer { lock.unlock() }
-        for i in 0..<2 where channel == nil || channel == i { head[i]=0; count[i]=0 }
+        for i in 0..<2 where channel == nil || channel == i { head[i]=0; count[i]=0 }; if channel == nil { lastAudible=nil }
+    }
+    // Consume each channel once, with either a stereo or a true mono output.
+    // A mono hardware route must never fall through to a silenced stereo callback.
+    private func pull(_ channel:Int, now:UInt64) -> Float {
+        guard count[channel] > 0 else { return 0 }
+        let v = enabled[channel] ? samples[channel][head[channel]] * gains[channel] : 0
+        head[channel]=(head[channel]+1)%samples[channel].count; count[channel]-=1
+        if abs(v) >= 0.002 {
+            audible[channel] += 1
+            lastAudible = now
+            if firstRender[channel] == nil { firstRender[channel] = now }
+        }
+        return v
     }
     func render(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int) {
         guard lock.try() else {
             for i in 0..<frames { left[i]=0; right[i]=0 }; return
         }
         defer { lock.unlock() }
+        let now=DispatchTime.now().uptimeNanoseconds
         for i in 0..<frames {
-            var a: Float = 0, b: Float = 0
-            if count[0] > 0 {
-                if enabled[0] { a = samples[0][head[0]] * gains[0]; if firstRender[0] == nil { firstRender[0] = DispatchTime.now().uptimeNanoseconds } }
-                head[0]=(head[0]+1)%samples[0].count; count[0]-=1
-            }
-            if count[1] > 0 {
-                if enabled[1] { b = samples[1][head[1]] * gains[1]; if firstRender[1] == nil { firstRender[1] = DispatchTime.now().uptimeNanoseconds } }
-                head[1]=(head[1]+1)%samples[1].count; count[1]-=1
-            }
+            let a=pull(0,now:now), b=pull(1,now:now)
             if mono { let mixed = max(-1,min(1,a+b)); left[i]=mixed; right[i]=mixed }
             else if swapped { left[i]=b; right[i]=a }
             else { left[i]=a; right[i]=b }
         }
     }
+    func renderMono(_ dest: UnsafeMutablePointer<Float>, frames:Int) {
+        guard lock.try() else { for i in 0..<frames { dest[i]=0 }; return }
+        defer { lock.unlock() }
+        let now=DispatchTime.now().uptimeNanoseconds
+        for i in 0..<frames { dest[i] = max(-1,min(1,pull(0,now:now)+pull(1,now:now))) }
+    }
+
 }
 
 // Gradual, bounded, pitch-preserving playback rate controller. The actual time

@@ -51,6 +51,7 @@ import UniformTypeIdentifiers
                             Text(started, style: .timer).font(.title2.monospacedDigit())
                         } else { Text("00:00").font(.title2.monospacedDigit()).foregroundColor(.secondary) }
                         ProgressView(value: model.inputLevel).accessibilityLabel("输入音量")
+                        if model.speakerPlaybackMute { Text("正在播报，收音稍后自动恢复").font(.caption).foregroundColor(.secondary) }
                         Button {
                             if engaged { model.stop() }
                             else if !model.keySaved || !consent { settings = true }
@@ -80,7 +81,7 @@ import UniformTypeIdentifiers
                             Label("双向译文 · 手机扬声器",systemImage:"speaker.wave.2")
                             GainRow(label:model.left.label,value:$model.leftGain)
                             GainRow(label:model.right.label,value:$model.rightGain)
-                            Text("请尽量轮流说话，避免回声。").font(.caption).foregroundColor(.secondary)
+                            Text("外放译文时自动暂停收音，播报结束恢复。请轮流说话。").font(.caption).foregroundColor(.secondary)
                         } else {
                             if model.mode == .media { GainRow(label: "原声", value: $model.sourceGain) }
                             else { Text("原声音量由系统及来源 App 控制").font(.caption).foregroundColor(.secondary) }
@@ -164,9 +165,8 @@ import UniformTypeIdentifiers
         }.playerCard()
     }
     private var latencyChannels: [Int] {
-        if !model.mode.dialog || model.direction == .left { return [0] }
-        if model.direction == .right { return [1] }
-        return model.swapped ? [1,0] : [0,1]
+        let channels = Translator.channels(for:model.mode,direction:model.direction)
+        return model.mode == .conversation && model.swapped ? channels.reversed().map { $0 } : channels
     }
     private func latencyChannelName(_ channel:Int) -> String {
         if !model.mode.dialog { return "译音" }
@@ -257,14 +257,14 @@ import UniformTypeIdentifiers
                 }
                 if introDone || page == 1 {
                     Section(header: Text("2 · 默认场景与语言")) {
-                        Toggle("智能追赶播放",isOn:$model.catchUp).disabled(engaged)
-                        Text("积压时自动逐渐加速至 1.20×，保持音调，不主动删除译文；可关闭与原速比较。").font(.caption)
+                        Toggle("智能追赶播放（双耳实验）",isOn:$model.catchUp).disabled(engaged)
+                        Text("默认关闭，直通原速低延迟；仅双耳模式可选开启作对照测试。").font(.caption)
                         Picker("模式", selection:Binding(get:{model.mode},set:{model.chooseMode($0)})) { ForEach(Translator.Mode.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
                         Picker(!model.mode.dialog ? "译文语言" : "我的语言", selection:$model.left) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
                         if model.mode.dialog {
                             Picker("对方语言", selection:$model.right) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
-                            Picker("翻译方向", selection:$model.direction) { ForEach(Translator.Direction.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
                             if model.mode == .conversation {
+                                Picker("翻译方向", selection:$model.direction) { ForEach(Translator.Direction.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
                                 Toggle("双耳同声（仅单方向）", isOn:$model.mono).disabled(engaged)
                                 Toggle("交换左右耳", isOn:$model.swapped)
                                 Button("测试左右耳分离") { model.testChannels() }.disabled(engaged)

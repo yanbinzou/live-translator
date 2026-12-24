@@ -2,7 +2,7 @@
 
 一款使用自己 Google AI Studio API Key 的 Android / iOS 实时语音翻译软件，无开发者服务器、无需注册第三方账号、无内置 API Key。
 
-**当前测试版本 0.2.0（V2）** · [构建记录与安装包](https://github.com/yanbinzou/live-translator/actions/runs/51532009343)
+**Android 0.2.0 / iOS 0.3.1（修复候选）** · [Android 构建记录与安装包](https://github.com/yanbinzou/live-translator/actions/runs/51532009343)
 
 ## 功能 / Features
 
@@ -10,7 +10,7 @@
 - 专用 Gemini 4 Live Translate，78 种官方文档支持的语言；单向模式仅开一个会话，双向使用两个。
 - 首次使用引导、安全保存 Key、记住语种/模式/音量、播放器式开始/停止、原文译文字幕。
 - Android 外部 App 音频：经系统 MediaProjection 授权且来源允许时捕获；独立译音音量，外部原声由系统/来源 App 控制。
-- Android / iOS 本地媒体：播放非 DRM 音视频并独立调节原声及译音。iOS 不支持任意外部 App 音频捕获。
+- Android / iOS 本地媒体：播放非 DRM 音视频并独立调节原声及译音。iOS 系统广播捕获为实验功能，需有效 App Group 签名、系统许可及来源允许；不支持任意应用及受保护内容。
 - Android 10+，iOS / iPadOS 15.6+。实际耳机路由、网络和 API 配额影响体验。
 
 ## 如何使用
@@ -44,3 +44,7 @@ Original project source: MIT. See [LICENSE](LICENSE). Third-party dependencies r
 ## iOS 0.3.0
 
 新增首页三场景、无耳机扬声器对话、智能追赶播放及实验性 ReplayKit 系统音频翻译。详情、实机限制、App Group 签名和验收步骤：[iOS 0.3.0 使用与测试说明](docs/ios-0.3.0.md)。
+
+## iOS 0.3.1（真机反馈修复候选）
+
+恢复内置麦克风普通 PCM 采集、外放单声道双向播报、自动防回声轮流对话；默认原速直通。系统广播启动前签名能力预检。详见 [修复说明及真机验收](docs/ios-0.3.1.md)。
