@@ -1,0 +1,206 @@
+name: Build iOS 0.3.1 refined and verify audio regressions
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live-translator-ios-031
+  cancel-in-progress: false
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      revision: ${{ steps.publish.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Publish and verify readable source (staging archive removed)
+        id: publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=Live-Translator-0.3.1-refinement.zip
+          if test -f "$archive"; then
+            echo '7a80eab3f45932e6dea71a25f57fdb506291a5317a5778e4e8562168874ecf01  Live-Translator-0.3.1-refinement.zip' | sha256sum -c
+            python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          allowed=set(['docs/ios-0.3.1.md', 'ios/Sources/AudioEngine.swift', 'ios/Sources/BroadcastBridge.swift', 'ios/Sources/LiveSession.swift', 'ios/Sources/MainView.swift', 'ios/Sources/Protocol.swift', 'ios/Sources/StereoQueue.swift', 'ios/Sources/Translator.swift', 'ios/Tests/ProtocolTests.swift'])
+          z=zipfile.ZipFile('Live-Translator-0.3.1-refinement.zip')
+          assert set(z.namelist())==allowed and len(z.namelist())==len(allowed)
+          for n in sorted(allowed):
+              p=Path(n); p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(z.read(n))
+          PY
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add docs/ios-0.3.1.md ios/Sources/AudioEngine.swift ios/Sources/BroadcastBridge.swift ios/Sources/LiveSession.swift ios/Sources/MainView.swift ios/Sources/Protocol.swift ios/Sources/StereoQueue.swift ios/Sources/Translator.swift ios/Tests/ProtocolTests.swift
+            git rm "$archive"
+            git commit -m 'iOS 0.3.1: robust capture format, graceful drain, boundary captions, quota diagnostics'
+            git push origin HEAD:main
+          fi
+          test -f ios/Broadcast/SampleHandler.swift
+          git rev-parse HEAD
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  ios:
+    needs: source
+    runs-on: macos-15-intel
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.revision }}
+          persist-credentials: false
+      - name: Select SDK supporting independent dual-route audio
+        run: |
+          set -eu
+          test -d /Applications/Xcode_26.3.app
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
+      - name: Prepare Xcode project and UI test harness
+        working-directory: ios
+        run: |
+          set -eu
+          mkdir -p PreviewUITests
+          cat > PreviewUITests/PreviewUITests.swift <<'SWIFT'
+          import XCTest
+          final class PreviewUITests: XCTestCase {
+              private func capture(_ name: String) {
+                  let a = XCTAttachment(screenshot:XCUIScreen.main.screenshot())
+                  a.name=name; a.lifetime = .keepAlways; add(a)
+              }
+              func testThreeSceneEntrypoints() {
+                  continueAfterFailure=false
+                  let app=XCUIApplication()
+                  app.launch()
+                  let later=app.buttons["稍后"]
+                  XCTAssertTrue(later.waitForExistence(timeout:30))
+                  later.tap()
+                  let ear=app.buttons["mode-面对面"]
+                  XCTAssertTrue(ear.waitForExistence(timeout:20))
+                  ear.tap()
+                  capture("01-Headphones")
+                  let speaker=app.buttons["mode-扬声器对话"]
+                  XCTAssertTrue(speaker.exists)
+                  speaker.tap()
+                  XCTAssertTrue(app.staticTexts.matching(NSPredicate(format:"label CONTAINS %@", "无需分享耳机")).firstMatch.waitForExistence(timeout:10))
+                  capture("02-Speaker")
+                  let media=app.buttons["mode-本地媒体"]
+                  XCTAssertTrue(media.exists)
+                  media.tap()
+                  let external=app.buttons["系统广播 · 实验"]
+                  XCTAssertTrue(external.waitForExistence(timeout:10))
+                  external.tap()
+                  XCTAssertTrue(app.staticTexts.matching(NSPredicate(format:"label CONTAINS %@", "系统音频 · 实验")).firstMatch.waitForExistence(timeout:10))
+                  capture("03-System-audio")
+              }
+              func testCaptionLayoutPreview() {
+                  let app=XCUIApplication()
+                  app.launchArguments=["--caption-layout-preview"]
+                  app.launch()
+                  let later=app.buttons["稍后"]
+                  if later.waitForExistence(timeout:8) { later.tap() }
+                  let notice=app.staticTexts.matching(NSPredicate(format:"label CONTAINS %@", "字幕样式预览")).firstMatch
+                  for _ in 0..<5 where !notice.isHittable { app.swipeUp() }
+                  XCTAssertTrue(notice.exists)
+                  capture("04-Caption-layout-sample")
+              }
+          }
+          SWIFT
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('project.yml');s=p.read_text()
+          harness='''  PreviewUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources: [PreviewUITests]
+              dependencies:
+                - target: LiveTranslator
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.yanbinzou.livetranslator.previewuitests
+                  GENERATE_INFOPLIST_FILE: YES
+                  TEST_TARGET_NAME: LiveTranslator
+          '''
+          assert '\nschemes:' in s
+          s=s.replace('\nschemes:','\n'+harness+'schemes:',1)
+          s=s.replace('LiveTranslatorTests: [test]','LiveTranslatorTests: [test]\n        PreviewUITests: [test]')
+          s=s.replace('targets: [LiveTranslatorTests]','targets: [LiveTranslatorTests, PreviewUITests]')
+          p.write_text(s)
+          PY
+          xcodebuild -version
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+      - name: Build actual unsigned device app and broadcast extension
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build-ios \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build | tee build-ios.log
+          APP=build-ios/Build/Products/Release-iphoneos/LiveTranslator.app
+          EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          lipo "$APP/$EXE" -verify_arch arm64
+          python3 - "$APP" <<'PY'
+          import sys,plistlib
+          from pathlib import Path
+          p=Path(sys.argv[1]); info=plistlib.loads((p/'Info.plist').read_bytes())
+          assert info['CFBundleIdentifier']=='com.yanbinzou.livetranslator'
+          assert info['CFBundleShortVersionString']=='0.3.1' and info['CFBundleVersion']=='6'
+          assert info['MinimumOSVersion']=='15.6'
+          assert 'audio' in info['UIBackgroundModes']
+          exts=list((p/'PlugIns').glob('*.appex'));assert len(exts)==1,exts
+          ext=plistlib.loads((exts[0]/'Info.plist').read_bytes())
+          assert ext['CFBundleIdentifier']==info['CFBundleIdentifier']+'.broadcast'
+          assert ext['NSExtension']['NSExtensionPointIdentifier']=='com.apple.broadcast-services-upload'
+          assert ext['NSExtension']['RPBroadcastProcessMode']=='RPBroadcastProcessModeSampleBuffer'
+          print('Verified host:',info['CFBundleIdentifier'],info['MinimumOSVersion'],'extension:',ext['CFBundleIdentifier'])
+          PY
+          EXT=$(find "$APP/PlugIns" -type d -name '*.appex' -maxdepth 1 | head -n1)
+          lipo "$EXT/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$EXT/Info.plist")" -verify_arch arm64
+          mkdir -p Payload ../device-artifacts
+          cp -R "$APP" Payload/
+          zip -qry ../device-artifacts/Live-Translator-0.3.1-iOS-unsigned.ipa Payload
+          cp build-ios.log AppGroups.entitlements ../device-artifacts/
+          cp ../docs/ios-0.3.1.md ../device-artifacts/
+          git rev-parse HEAD > ../device-artifacts/source-commit.txt
+          (cd ../device-artifacts && shasum -a 256 *.ipa > SHA256SUMS.ios.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iOS-0.3.1-device-IPA
+          path: device-artifacts/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Run actual regression tests and capture interfaces
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          UDID="$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; v=[x for vs in d.values() for x in vs if x["isAvailable"] and x["name"].startswith("iPhone")]; print(next((x["udid"] for x in v if x["name"]=="iPhone 16 Pro"),v[0]["udid"]))')"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl ui "$UDID" appearance light
+          xcrun simctl status_bar "$UDID" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState discharging --batteryLevel 100 || true
+          xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -configuration Debug \
+            -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath build-preview \
+            -resultBundlePath preview-results.xcresult CODE_SIGNING_ALLOWED=NO \
+            -parallel-testing-enabled NO -only-testing:LiveTranslatorTests -only-testing:PreviewUITests test | tee preview-test.log
+      - name: Export screenshot evidence and logs
+        if: always()
+        working-directory: ios
+        run: |
+          mkdir -p ../preview-artifacts
+          if test -d preview-results.xcresult; then
+            xcrun xcresulttool export attachments --path preview-results.xcresult --output-path ../preview-artifacts
+          fi
+          if test -f preview-test.log; then cp preview-test.log ../preview-artifacts/; fi
+          if test -f build-ios.log; then cp build-ios.log ../preview-artifacts/; fi
+          git rev-parse HEAD > ../preview-artifacts/source-commit.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iOS-0.3.1-tests-and-interfaces
+          path: preview-artifacts/
+          if-no-files-found: error
+          retention-days: 7
