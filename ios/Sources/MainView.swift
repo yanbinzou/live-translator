@@ -46,6 +46,7 @@ import UniformTypeIdentifiers
                                 .disabled(model.busy)
                         }
                     }.playerCard()
+                    latencyCard
                     VStack(alignment: .leading, spacing: 10) {
                         if model.mode == .conversation {
                             HStack {
@@ -78,6 +79,46 @@ import UniformTypeIdentifiers
                 if case .success(let urls) = result, let url = urls.first { model.load(url) }
             }
         }.navigationViewStyle(.stack)
+    }
+    private var latencyCard: some View {
+        VStack(alignment:.leading, spacing:12) {
+            HStack {
+                Label("翻译延迟",systemImage:"clock").font(.subheadline.bold())
+                Spacer()
+                Text(model.active ? "实时监测" : "首音 / 积压").font(.caption).foregroundColor(.secondary)
+            }
+            ForEach(latencyChannels,id:\.self) { channel in
+                let badge = model.latencyBadges.first { $0.channel == channel }
+                let first = badge?.firstRenderMs
+                let waiting = badge?.waitingMs
+                let queue = badge?.queuedMs
+                HStack(spacing:12) {
+                    Text(latencyChannelName(channel)).font(.caption.bold()).frame(minWidth:60,alignment:.leading)
+                    Spacer(minLength:0)
+                    latencyValue(waiting != nil && first == nil ? "等待首音" : "首译音", first ?? waiting, color: first == nil ? .secondary : .blue)
+                    Divider().frame(height:32)
+                    latencyValue("播放积压",queue,color: (queue ?? 0) >= 1000 ? .orange : .primary)
+                }.accessibilityElement(children:.combine)
+            }
+            Text("首译音为本次首次有效输入至本机渲染；连续讲话时仅播放积压实时更新。").font(.caption2).foregroundColor(.secondary)
+        }.playerCard()
+    }
+    private var latencyChannels: [Int] {
+        if model.mode == .media || model.direction == .left { return [0] }
+        if model.direction == .right { return [1] }
+        return model.swapped ? [1,0] : [0,1]
+    }
+    private func latencyChannelName(_ channel:Int) -> String {
+        if model.mode == .media { return "译音" }
+        if model.mono { return "双耳" }
+        return (channel == 0) != model.swapped ? "左耳" : "右耳"
+    }
+    private func latencyValue(_ label:String,_ ms:Int?,color:Color) -> some View {
+        VStack(alignment:.trailing,spacing:3) {
+            Text(label).font(.caption2).foregroundColor(.secondary)
+            Text(ms.map { String(format:"%.1f 秒",Double($0)/1000) } ?? "—")
+                .font(.subheadline.monospacedDigit().bold()).foregroundColor(color)
+        }
     }
     private var mediaCard: some View {
         VStack(alignment: .leading, spacing: 10) {

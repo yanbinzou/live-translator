@@ -2,6 +2,14 @@ import Foundation
 
 // Diagnostic timestamps only; no audio, transcript, network address or key is persisted.
 // The initial voiced PCM threshold is not a linguistic turn boundary.
+struct AudioLatencyBadge: Identifiable, Equatable {
+    let channel: Int
+    let firstRenderMs: Int?
+    let waitingMs: Int?
+    let queuedMs: Int?
+    var id: Int { channel }
+}
+
 struct FirstAudioTiming {
     var input: UInt64?
     var sent: [UInt64?] = [nil,nil]
@@ -18,6 +26,19 @@ struct FirstAudioTiming {
     static func ms(_ start: UInt64?, _ end: UInt64?) -> Int? {
         guard let start = start, let end = end, end >= start else { return nil }
         return Int((end - start) / 1_000_000)
+    }
+    // A monotonic measured first-input-to-render time, then instantaneous local queue length.
+    // There is no guaranteed per-phrase source/output alignment during continuous speech.
+    func badges(channels: [Int], output: StereoQueue.Snapshot, now: UInt64, measuring: Bool) -> [AudioLatencyBadge] {
+        channels.compactMap { channel in
+            guard sent.indices.contains(channel), output.firstRender.indices.contains(channel),
+                  output.queued.indices.contains(channel) else { return nil }
+            let first = Self.ms(input, output.firstRender[channel])
+            return AudioLatencyBadge(channel: channel,
+                firstRenderMs: first,
+                waitingMs: measuring && first == nil ? Self.ms(input, now) : nil,
+                queuedMs: measuring ? output.queued[channel]*1000/24000 : nil)
+        }
     }
     func report(channels: [Int], output: StereoQueue.Snapshot, ioMs: Int, routeMs: Int) -> String {
         func label(_ value: Int?) -> String { value.map { "\($0) ms" } ?? "等待" }

@@ -11,6 +11,7 @@ import UIKit
     @Published var right: Language = .english { didSet { UserDefaults.standard.set(right.rawValue, forKey: "v2.right");  } }
     @Published var fastPhrases = true { didSet { UserDefaults.standard.set(fastPhrases, forKey: "v2.fastPhrases") } }
     @Published var latencyText = "开始一段新会话后显示统计"
+    @Published private(set) var latencyBadges: [AudioLatencyBadge] = []
     @Published var direct = false { didSet { UserDefaults.standard.set(direct, forKey: "v2.direct");  } }
     @Published var swapped = false { didSet { UserDefaults.standard.set(swapped, forKey: "v2.swapped"); applyControls() } }
     @Published var mono = false { didSet { UserDefaults.standard.set(mono, forKey: "v2.mono"); applyControls() } }
@@ -129,6 +130,7 @@ import UIKit
         let config: [(Int,Language)] = isMedia ? [(0,left)] :
             (direction == .left ? [(0,left)] : (direction == .right ? [(1,right)] : [(0,left),(1,right)]))
         trace = FirstAudioTiming()
+        latencyBadges = []
         traceChannels = config.map { $0.0 }
         latencyText = "正在建立连接，尚未采集音频"
         lastTraceUpdate = .distantPast
@@ -234,10 +236,14 @@ import UIKit
             try? await Task.sleep(nanoseconds: isMedia ? 30_000_000 : 10_000_000)
         }
     }
-    private func refreshTrace() {
+    private func refreshTrace(final: Bool = false) {
         guard traceEngaged else { return }
         let session = AVAudioSession.sharedInstance()
-        latencyText = trace.report(channels:traceChannels, output: audio.output.snapshot(),
+        let snapshot = audio.output.snapshot()
+        let next = trace.badges(channels:traceChannels, output:snapshot,
+                                now:DispatchTime.now().uptimeNanoseconds, measuring:!final)
+        if next != latencyBadges { latencyBadges = next }
+        latencyText = trace.report(channels:traceChannels, output: snapshot,
                                    ioMs:Int(session.ioBufferDuration*1000), routeMs:Int(session.outputLatency*1000))
         lastTraceUpdate = Date()
     }
@@ -259,7 +265,7 @@ import UIKit
     private func restart() { stop(); launch() }
     func pause() { guard active || busy else { return }; stop("已暂停"); paused = true }
     func stop(_ message: String = "已停止") {
-        refreshTrace(); traceEngaged=false
+        refreshTrace(final:true); traceEngaged=false
         generation = UUID()
         active = false; busy = false; paused = false; diagnostics = false
         connectTask?.cancel(); connectTask = nil; tickTask?.cancel(); tickTask=nil
