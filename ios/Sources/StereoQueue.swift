@@ -9,10 +9,19 @@ final class StereoQueue {
     private var swapped = false
     private var enabled = [true,true]
     private var mono = false
+    private var renderingEnabled=true
+    // Alternate output must preserve the other channel instead of consuming it.
+    private var selectedPlaybackChannel:Int?
+    func selectPlaybackChannel(_ channel:Int?) {
+        lock.lock();defer { lock.unlock() }
+        selectedPlaybackChannel=channel
+    }
+    func allowRendering(_ enabled:Bool) { lock.lock();renderingEnabled=enabled;lock.unlock() }
     private var firstRender: [UInt64?] = [nil, nil]
     private var dropped = [0,0]
     private var received = [0,0], audible = [0,0], interruptions = [0,0]
     private var lastAudible: UInt64?
+    private var lastAudibleByChannel: [UInt64?] = [nil,nil]
     struct Snapshot {
         let queued: [Int]
         let firstRender: [UInt64?]
@@ -20,7 +29,7 @@ final class StereoQueue {
     }
     func resetTiming() {
         lock.lock(); defer { lock.unlock() }
-        firstRender = [nil,nil]; dropped = [0,0]; received = [0,0]; audible = [0,0]; interruptions = [0,0]; lastAudible=nil
+        firstRender = [nil,nil]; dropped = [0,0]; received = [0,0]; audible = [0,0]; interruptions = [0,0]; lastAudible=nil; lastAudibleByChannel=[nil,nil]
     }
     func snapshot() -> Snapshot {
         lock.lock(); defer { lock.unlock() }
@@ -32,9 +41,10 @@ final class StereoQueue {
             "\(i == 0 ? "我的译文" : "对方译文")：返回 PCM \(received[i]*1000/24000) ms · 非静音渲染 \(audible[i]*1000/24000) ms · 服务端中断 \(interruptions[i]) 次"
         }.joined(separator:"\n")
     }
-    func recentlyAudible(now:UInt64=DispatchTime.now().uptimeNanoseconds, tailMs:UInt64=450) -> Bool {
+    func recentlyAudible(now:UInt64=DispatchTime.now().uptimeNanoseconds, tailMs:UInt64=450,channel:Int?=nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let last=lastAudible,now>=last else { return false }
+        let selected=channel.flatMap { (0..<2).contains($0) ? lastAudibleByChannel[$0] : nil }
+        guard let last=(channel == nil ? lastAudible : selected),now>=last else { return false }
         return now-last <= tailMs*1_000_000
     }
     func noteInterruption(_ channel: Int) {
@@ -63,17 +73,18 @@ final class StereoQueue {
     }
     func clear(channel: Int? = nil) {
         lock.lock(); defer { lock.unlock() }
-        for i in 0..<2 where channel == nil || channel == i { head[i]=0; count[i]=0 }; if channel == nil { lastAudible=nil }
+        for i in 0..<2 where channel == nil || channel == i { head[i]=0; count[i]=0 }; if channel == nil { lastAudible=nil;lastAudibleByChannel=[nil,nil] }
     }
     // Consume each channel once, with either a stereo or a true mono output.
     // A mono hardware route must never fall through to a silenced stereo callback.
     private func pull(_ channel:Int, now:UInt64) -> Float {
-        guard count[channel] > 0 else { return 0 }
+        guard selectedPlaybackChannel == nil || selectedPlaybackChannel == channel, count[channel] > 0 else { return 0 }
         let v = enabled[channel] ? samples[channel][head[channel]] * gains[channel] : 0
         head[channel]=(head[channel]+1)%samples[channel].count; count[channel]-=1
         if abs(v) >= 0.002 {
             audible[channel] += 1
             lastAudible = now
+            lastAudibleByChannel[channel]=now
             if firstRender[channel] == nil { firstRender[channel] = now }
         }
         return v
@@ -83,6 +94,7 @@ final class StereoQueue {
             for i in 0..<frames { left[i]=0; right[i]=0 }; return
         }
         defer { lock.unlock() }
+        guard renderingEnabled else { for i in 0..<frames { left[i]=0;right[i]=0 };return }
         let now=DispatchTime.now().uptimeNanoseconds
         for i in 0..<frames {
             let a=pull(0,now:now), b=pull(1,now:now)
@@ -94,6 +106,7 @@ final class StereoQueue {
     func renderMono(_ dest: UnsafeMutablePointer<Float>, frames:Int) {
         guard lock.try() else { for i in 0..<frames { dest[i]=0 }; return }
         defer { lock.unlock() }
+        guard renderingEnabled else { for i in 0..<frames { dest[i]=0 };return }
         let now=DispatchTime.now().uptimeNanoseconds
         for i in 0..<frames { dest[i] = max(-1,min(1,pull(0,now:now)+pull(1,now:now))) }
     }
@@ -114,5 +127,14 @@ enum CatchUpRate {
         let desired = target(queuedSamples:queuedSamples,enabled:enabled)
         if !enabled || desired == 1 { return max(1,current-0.045) }
         return min(1.20,max(1,current + min(0.025,max(-0.045,desired-current))))
+    }
+}
+
+// Do not change a route before the active stream and its audible tail are done.
+enum AlternatingOutputPolicy {
+    static func next(current:Int,queued:[Int],recentlyAudible:Bool,finishing:Bool) -> Int {
+        guard queued.count==2,(0..<2).contains(current),queued[current]==0,!recentlyAudible else { return current }
+        if current==0 { return queued[1]>0 ? 1 : 0 }
+        return !finishing || queued[0]>0 ? 0 : 1
     }
 }

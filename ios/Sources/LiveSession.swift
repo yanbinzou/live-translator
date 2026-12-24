@@ -8,6 +8,28 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
                     completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
+// Per-session delivery state; captions, returned audio, and local playback
+// complete independently. Silence in the target language is legitimate.
+struct GracefulDrain {
+    var endSentAt: Date?
+    var lastVoiceSentAt: Date?
+    var lastOutputAt: Date?
+    var lastTranslatedAt: Date?
+    var lastTurnCompleteAt: Date?
+    var serverClosed = false
+    func ready(now:Date) -> Bool {
+        if serverClosed { return true }
+        guard let end=endSentAt else { return false }
+        let last=max(end,lastOutputAt ?? end)
+        let boundary = lastTurnCompleteAt ?? .distantPast
+        let noNewVoice = (lastVoiceSentAt ?? .distantPast) <= boundary
+        return now.timeIntervalSince(last) >= (noNewVoice ? 3 : 8)
+    }
+    func unresolvedOutput() -> Bool {
+        // No output at all can be valid when echoTargetLanguage=false.
+        lastTranslatedAt.map { $0 > (lastTurnCompleteAt ?? .distantPast) } ?? false
+    }
+}
 @MainActor final class LiveSession {
     private let network: URLSession
     private let protector = NoRedirect()
@@ -22,8 +44,13 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
     private var setupWait: CheckedContinuation<Void, Error>?
     private var setupTimer: Task<Void, Never>?
     private var inputEnded = false
+    private(set) var drainState=GracefulDrain()
+    private(set) var sentBytes=0, returnedBytes=0, droppedInputFrames=0
+    var onTurnBoundary: (() -> Void)?
+    var onGoAway: (() -> Void)?
     var onPCM: ((Data) -> Void)?
     var onTranscript: ((String, String) -> Void)?
+    var onInputLanguage: ((String?, String) -> Void)?
     var onClosed: ((String, Bool) -> Void)?
     var onInterrupted: (() -> Void)?
 
@@ -52,7 +79,7 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
             mint.setValue(key, forHTTPHeaderField: "x-goog-api-key")
             mint.setValue("application/json", forHTTPHeaderField: "Content-Type")
             mint.httpBody = try JSONSerialization.data(withJSONObject: [
-                "uses": 1, "expireTime": formatter.string(from: now.addingTimeInterval(600)),
+                "uses": 1, "expireTime": formatter.string(from: now.addingTimeInterval(1800)),
                 "newSessionExpireTime": formatter.string(from: now.addingTimeInterval(60)), "bidiGenerateContentSetup": setup])
             let (data, response): (Data, URLResponse)
             do { (data, response) = try await network.data(for: mint) }
@@ -97,21 +124,45 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
                     let code = error["code"] as? Int ?? 0
                     fail(Wire.error(code), code == 409); return
                 }
-                if value["goAway"] != nil { fail("服务端请求轮换会话", true); return }
+                if value["goAway"] != nil {
+                    if !inputEnded { if let onGoAway=onGoAway { onGoAway() } else { fail("服务端请求轮换会话",true);return } }
+                    // Provider still allows a short period before hard close.
+                    // Keep receiving during a bounded ending instead of deleting queued speech.
+                }
                 if value["setupComplete"] != nil {
                     ready = true; setupTimer?.cancel()
                     setupWait?.resume(); setupWait = nil
                 }
                 if let content = value["serverContent"] as? [String: Any] {
                     if content["interrupted"] as? Bool == true { onInterrupted?() }
-                    for pcm in try Wire.audio(value) { onPCM?(pcm) }
-                    let a = (content["inputTranscription"] as? [String: Any])?["text"] as? String ?? ""
+                    let pcmParts=try Wire.audio(value)
+                    for pcm in pcmParts {
+                        drainState.lastOutputAt=Date();drainState.lastTranslatedAt=Date();returnedBytes += pcm.count;onPCM?(pcm)
+                    }
+                    let original = content["inputTranscription"] as? [String: Any]
+                    let a = original?["text"] as? String ?? ""
+                    if !a.isEmpty { onInputLanguage?(original?["languageCode"] as? String,a) }
                     let b = (content["outputTranscription"] as? [String: Any])?["text"] as? String ?? ""
-                    if !a.isEmpty || !b.isEmpty { onTranscript?(a,b) }
+                    if !a.isEmpty || !b.isEmpty {
+                        drainState.lastOutputAt=Date();if !b.isEmpty { drainState.lastTranslatedAt=Date() };onTranscript?(a,b)
+                    }
+                    // generationComplete may precede late transcript fragments.
+                    if content["turnComplete"] as? Bool == true {
+                        drainState.lastTurnCompleteAt=Date()
+                        onTurnBoundary?()
+                    } else if content["interrupted"] as? Bool == true {
+                        onTurnBoundary?()
+                    }
                 }
             }
         } catch {
             guard !shutdown else { return }
+            if inputEnded && socket?.closeCode == .normalClosure {
+                // Preserve local audio/last drafts after a clean upstream close.
+                // Whether generation was truncated is qualified by the caller.
+                drainState.serverClosed=true
+                stop();return
+            }
             if let response = socket?.response as? HTTPURLResponse, response.statusCode >= 400 {
                 fail(Wire.error(response.statusCode), false)
             } else {
@@ -120,11 +171,14 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
             }
         }
     }
-    // Cap 1 second of unsubmitted input. Drop oldest complete chunks instead of increasing delay.
+    // Cap 2 seconds of unsubmitted input; record every overflow rather than hide it.
     func send(_ pcm: Data, voiced: Bool = false) {
         guard ready, !shutdown, !inputEnded, pcm.count > 0, pcm.count <= 3200, pcm.count % 2 == 0 else { return }
-        if outgoing.count >= 10 { outgoing.removeFirst() }
+        if outgoing.count >= 20 { outgoing.removeFirst();droppedInputFrames += 1 }
         outgoing.append((pcm, voiced))
+        startSender()
+    }
+    private func startSender() {
         if tx == nil {
             tx = Task { [weak self] in
                 guard let self = self else { return }
@@ -133,13 +187,20 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
                     while !self.shutdown, !self.outgoing.isEmpty, let ws = self.socket {
                         let block = self.outgoing.removeFirst()
                         try await ws.send(.string(try Wire.text(Wire.pcm(block.data))))
-                        if block.voiced && !self.voicedSent && !self.shutdown {
-                            self.voicedSent = true
-                            self.onFirstVoicedSent?(DispatchTime.now().uptimeNanoseconds)
+                        if !self.shutdown {
+                            self.sentBytes += block.data.count
+                            if block.voiced {
+                                self.drainState.lastVoiceSentAt=Date()
+                                if !self.voicedSent {
+                                    self.voicedSent = true
+                                    self.onFirstVoicedSent?(DispatchTime.now().uptimeNanoseconds)
+                                }
+                            }
                         }
                     }
-                    if self.inputEnded, !self.shutdown, let ws = self.socket {
+                    if self.inputEnded, !self.shutdown,self.drainState.endSentAt == nil,let ws = self.socket {
                         try await ws.send(.string("{\"realtimeInput\":{\"audioStreamEnd\":true}}"))
+                        self.drainState.endSentAt=Date()
                     }
                 } catch {
                     if !self.shutdown {
@@ -155,9 +216,9 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
         }
     }
     func endInput() {
-        guard let ws = socket, ready, !shutdown, !inputEnded else { return }
-        inputEnded = true
-        if tx == nil { Task { try? await ws.send(.string("{\"realtimeInput\":{\"audioStreamEnd\":true}}")) } }
+        guard socket != nil, ready, !shutdown, !inputEnded else { return }
+        inputEnded=true
+        startSender()
     }
     func stop() {
         guard !shutdown else { return }
@@ -171,6 +232,6 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
         guard !shutdown else { return }
         if let waiter = setupWait {
             setupWait = nil; waiter.resume(throwing: LiveIssue.message(message)); stop()
-        } else { stop(); onClosed?(message, retry) }
+        } else { if inputEnded { drainState.serverClosed=true };stop(); onClosed?(message, retry) }
     }
 }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVKit
 import ReplayKit
 import UniformTypeIdentifiers
@@ -20,12 +21,15 @@ import UniformTypeIdentifiers
                 VStack(spacing: 18) {
                     VStack(spacing: 8) {
                         Text(model.mode.title).font(.title.bold())
-                        Text(model.mode.dialog ? "\(model.left.label)  ⇄  \(model.right.label)" : "自动识别 → \(model.left.label)")
+                        Text(model.mode.dialog ? "\(model.left.label)  ⇄  \(model.peerLabel)" : "自动识别 → \(model.left.label)")
                             .font(.subheadline).foregroundColor(.secondary)
                         Label(model.status, systemImage: engaged ? "waveform" : "circle")
                             .font(.footnote).foregroundColor(model.active ? .green : .secondary)
                             .multilineTextAlignment(.center).accessibilityIdentifier("status")
                     }.frame(maxWidth: .infinity)
+                    if let hint=model.peerHint {
+                        Text(hint).font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
+                    }
                     modePicker
                     if model.mode.dialog {
                         Label(model.headphonesDetected ? "当前输出：耳机" : "当前未检测到耳机输出",
@@ -43,6 +47,13 @@ import UniformTypeIdentifiers
                     if model.mode == .speaker {
                         Label("手机扬声器对话 · 无需分享耳机",systemImage:"speaker.wave.2").font(.callout)
                             .foregroundColor(.secondary).frame(maxWidth:.infinity,alignment:.leading)
+                        Picker("输出方式",selection:Binding(get:{model.speakerSplit},set:{model.chooseSpeakerSplit($0)})) {
+                            Text("双方外放").tag(false)
+                            Text("耳机 + 外放").tag(true)
+                        }.pickerStyle(.segmented).disabled(model.busy || model.paused || model.finishing)
+                        if model.active && model.speakerAlternating {
+                            Text(model.alternateRouteLabel).font(.caption).foregroundColor(.secondary)
+                        }
                     }
                     VStack(spacing: 12) {
                         Image(systemName: model.mode == .conversation ? "headphones" : (model.mode == .speaker ? "speaker.wave.2" : "waveform"))
@@ -53,15 +64,15 @@ import UniformTypeIdentifiers
                         ProgressView(value: model.inputLevel).accessibilityLabel("输入音量")
                         if model.speakerPlaybackMute { Text("正在播报，收音稍后自动恢复").font(.caption).foregroundColor(.secondary) }
                         Button {
-                            if engaged { model.stop() }
+                            if engaged { model.requestStop() }
                             else if !model.keySaved || !consent { settings = true }
                             else if model.mode == .media && model.mediaName.isEmpty { importer = true }
                             else { model.start() }
                         } label: {
-                            Label(engaged ? "停止翻译" : "开始翻译", systemImage: engaged ? "stop.fill" : "play.fill")
+                            Label(model.finishing ? "立即停止" : (engaged ? "停止翻译" : "开始翻译"), systemImage: engaged ? "stop.fill" : "play.fill")
                                 .font(.headline).frame(maxWidth: .infinity).padding(12)
                         }.buttonStyle(.borderedProminent).tint(engaged ? .red : .blue)
-                        if engaged && model.mode != .external {
+                        if engaged && !model.finishing && model.mode != .external {
                             Button(model.paused ? "继续" : "暂停") { if model.paused { model.resume() } else { model.pause() } }
                                 .disabled(model.busy)
                         }
@@ -75,13 +86,16 @@ import UniformTypeIdentifiers
                                 Button { model.swapped.toggle() } label: { Label("交换", systemImage: "arrow.left.arrow.right") }
                             }.font(.subheadline)
                             GainRow(label: model.left.label, value: $model.leftGain)
-                            GainRow(label: model.right.label, value: $model.rightGain)
+                            GainRow(label: model.peerLabel, value: $model.rightGain)
                             Text("对方：\(model.swapped ? "左耳" : "右耳") · \(model.direction.rawValue)").font(.caption).foregroundColor(.secondary)
                         } else if model.mode == .speaker {
-                            Label("双向译文 · 手机扬声器",systemImage:"speaker.wave.2")
+                            Label(model.speakerSplit ? "我的译文 → 耳机 · 对方译文 → 外放" : "双向译文 · 手机扬声器",systemImage:"speaker.wave.2")
                             GainRow(label:model.left.label,value:$model.leftGain)
-                            GainRow(label:model.right.label,value:$model.rightGain)
-                            Text("外放译文时自动暂停收音，播报结束恢复。请轮流说话。").font(.caption).foregroundColor(.secondary)
+                            GainRow(label:model.peerLabel,value:$model.rightGain)
+                            if model.speakerParallel {
+                                Toggle("边播边听（实验）",isOn:$model.splitContinuous)
+                            }
+                            Text(model.speakerListeningLabel).font(.caption).foregroundColor(.secondary)
                         } else {
                             if model.mode == .media { GainRow(label: "原声", value: $model.sourceGain) }
                             else { Text("原声音量由系统及来源 App 控制").font(.caption).foregroundColor(.secondary) }
@@ -123,7 +137,7 @@ import UniformTypeIdentifiers
                 .foregroundColor(selected ? .white : .blue)
                 .background(selected ? Color.blue : Color(UIColor.secondarySystemGroupedBackground))
                 .cornerRadius(13)
-        }.buttonStyle(.plain).disabled(engaged && !(model.active && model.mode.dialog && mode.dialog)).accessibilityLabel(label).accessibilityIdentifier("mode-"+mode.rawValue).accessibilityAddTraits(selected ? .isSelected : [])
+        }.buttonStyle(.plain).disabled(engaged && !(model.active && !model.finishing && model.mode.dialog && mode.dialog)).accessibilityLabel(label).accessibilityIdentifier("mode-"+mode.rawValue).accessibilityAddTraits(selected ? .isSelected : [])
     }
     private var externalCard: some View {
         VStack(alignment:.leading,spacing:10) {
@@ -196,7 +210,15 @@ import UniformTypeIdentifiers
     private func time(_ value: Double) -> String { let n = Int(max(0,value));return String(format:"%02d:%02d",n/60,n%60) }
     private var captionPanel: some View {
         VStack(spacing:12) {
-            HStack { Label("实时字幕",systemImage:"text.alignleft").font(.subheadline.bold());Spacer() }
+            HStack {
+                Label("实时字幕",systemImage:"text.alignleft").font(.subheadline.bold());Spacer()
+                let selected = captionChoice == 0 ? model.input : (captionChoice == 2 && model.mode.dialog ? model.translatedRight : model.translatedLeft)
+                if !selected.visibleRows.isEmpty {
+                    Button { UIPasteboard.general.string=selected.visibleRows.map(\.text).joined(separator:"\n") } label: {
+                        Image(systemName:"doc.on.doc").accessibilityLabel("复制当前字幕")
+                    }
+                }
+            }
             #if DEBUG
             if model.captionLayoutPreview {
                 Text("字幕样式预览 · 示例文本，非真实翻译").font(.caption.bold()).foregroundColor(.orange)
@@ -261,15 +283,27 @@ import UniformTypeIdentifiers
                         Text("默认关闭，直通原速低延迟；仅双耳模式可选开启作对照测试。").font(.caption)
                         Picker("模式", selection:Binding(get:{model.mode},set:{model.chooseMode($0)})) { ForEach(Translator.Mode.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
                         Picker(!model.mode.dialog ? "译文语言" : "我的语言", selection:$model.left) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
+                        Button("恢复手机系统语言") { model.left=Language.systemDefault }.disabled(engaged)
                         if model.mode.dialog {
-                            Picker("对方语言", selection:$model.right) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
+                            Toggle("自动识别对方语言", isOn:$model.autoPeer).disabled(engaged)
+                            if model.autoPeer {
+                                Text("开始后请对方先说一句，识别后锁定本次对话。反向连接就绪前，请先等待。").font(.caption)
+                            } else {
+                                Picker("对方语言", selection:$model.right) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
+                            }
                             if model.mode == .conversation {
                                 Picker("翻译方向", selection:$model.direction) { ForEach(Translator.Direction.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
                                 Toggle("双耳同声（仅单方向）", isOn:$model.mono).disabled(engaged)
                                 Toggle("交换左右耳", isOn:$model.swapped)
                                 Button("测试左右耳分离") { model.testChannels() }.disabled(engaged)
                                 Text("两人各戴一只耳机，关闭系统单声道/空间音频。\n当前输出：\(model.route)").font(.caption)
-                            } else { Text("双向译文通过手机扬声器播出。耳机与外放独立分流需兼容系统与硬件，暂不承诺。").font(.caption) }
+                            } else {
+                                Text("耳机 + 外放默认自动交替，适合问路、购物等短对话。").font(.caption)
+                                if model.splitSupported {
+                                    Toggle("独立并行输出（实验）",isOn:$model.preferParallel).disabled(engaged)
+                                    Text("需支持双路音频的耳机；不确定时保持关闭。").font(.caption)
+                                }
+                            }
                         } else { Text("本地媒体支持独立音量。系统广播为实验功能，必须亲自授权，受 iOS 与内容保护限制。").font(.caption) }
                     }
                 }
@@ -284,7 +318,7 @@ import UniformTypeIdentifiers
                         if page == 0 { Button("下一步") { page=1 }.disabled(!model.keySaved || !consent || engaged) }
                         else {
                             Button("完成，开始使用") { introDone=true;dismiss() }
-                                .disabled(model.mode.dialog && (model.left == model.right || (model.mode == .conversation && model.mono && model.direction == .both)))
+                                .disabled(model.mode.dialog && ((!model.autoPeer && model.left.sameSpokenLanguage(as:model.right)) || (model.mode == .conversation && model.mono && model.direction == .both)))
                             Button("上一步") { page=0 }
                         }
                     }

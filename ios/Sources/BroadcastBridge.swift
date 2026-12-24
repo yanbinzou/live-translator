@@ -245,7 +245,7 @@ final class BroadcastReceiver {
                 self.lock.lock()
                 if self.request == id { self.ended = true; self.alive = false }
                 self.lock.unlock()
-                self.closeOnQueue()
+                self.closeOnQueue(keepPending:true)
             }
         }
         timer.resume()
@@ -310,7 +310,7 @@ final class BroadcastReceiver {
     private func resolve(_ result:Result<Void,Error>) {
         let callback=startup; startup=nil; callback?(result)
     }
-    private func closeOnQueue() {
+    private func closeOnQueue(keepPending:Bool=false) {
         resolve(.failure(CancellationError()))
         statusTimer?.cancel(); statusTimer = nil
         listener?.stateUpdateHandler = nil; listener?.newConnectionHandler = nil
@@ -318,7 +318,7 @@ final class BroadcastReceiver {
         connections.forEach { $0.cancel() }; connections.removeAll()
         lock.lock()
         let old = config
-        alive = false; config = nil; pending.removeAll(); lock.unlock()
+        alive = false; config = nil; if !keepPending { pending.removeAll() }; lock.unlock()
         old?.clearIfCurrent()
     }
 }

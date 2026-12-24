@@ -13,8 +13,24 @@ import UIKit
     }
     enum Direction: String, CaseIterable { case both = "自动双向", left = "译给我", right = "译给对方" }
     @Published var mode: Mode = .conversation { didSet { UserDefaults.standard.set(mode.rawValue, forKey: "v2.mode");  } }
-    @Published var left: Language = .chinese { didSet { UserDefaults.standard.set(left.rawValue, forKey: "v2.left");  } }
+    @Published var left: Language = Language.systemDefault { didSet { UserDefaults.standard.set(left.rawValue, forKey: "v2.left");  } }
     @Published var right: Language = .english { didSet { UserDefaults.standard.set(right.rawValue, forKey: "v2.right");  } }
+    @Published var autoPeer = true { didSet {
+        UserDefaults.standard.set(autoPeer,forKey:"v31.autoPeer")
+        detectedPeer=nil; detector=PeerLanguageDetector()
+    } }
+    @Published private(set) var detectedPeer: Language?
+    @Published private(set) var peerConnecting = false
+    private var detector=PeerLanguageDetector()
+    private var peerTask: Task<Void,Never>?
+    var peerLabel: String { autoPeer ? (detectedPeer?.label ?? "自动识别") : right.label }
+    var peerHint: String? {
+        guard mode.dialog,autoPeer,active,!finishing else { return nil }
+        if peerConnecting { return "已识别：\(peerLabel) · 正在连接反向翻译，请稍候" }
+        if detectedPeer == nil { return "请对方先说一句完整的话，自动识别语言" }
+        return "本次对话语言已锁定；识别错误可停止后手动更改"
+    }
+
     @Published var catchUp = false { didSet { UserDefaults.standard.set(catchUp,forKey:"v31.catchUp") } }
     @Published private(set) var playbackRate: Float = 1
     @Published private(set) var broadcastReady = false
@@ -33,6 +49,12 @@ import UIKit
     @Published var status = "待机"
     @Published var keySaved = KeyStore.get() != nil
     @Published var active = false
+    @Published private(set) var finishing = false
+    private var finishStarted=Date.distantPast
+    private var finishResult="已停止"
+    private var finishFailure:String?
+    private var finishRestart=false
+    private var finishQuietSince: Date?
     @Published var busy = false
     @Published var paused = false
     #if DEBUG
@@ -49,6 +71,39 @@ import UIKit
     @Published var mediaDuration: Double = 0
     @Published var inputLevel: Double = 0
     @Published private(set) var speakerPlaybackMute = false
+    @Published private(set) var speakerSplit=false
+    @Published var preferParallel=false { didSet { UserDefaults.standard.set(preferParallel,forKey:"v31.preferParallel") } }
+    @Published private(set) var alternateChannel=0
+    var speakerParallel:Bool { speakerSplit && preferParallel && splitSupported }
+    var speakerAlternating:Bool { mode == .speaker && speakerSplit && !speakerParallel }
+    var alternateRouteLabel:String { alternateChannel == 0 ? "耳机收听 · 外放译文等待中" : "手机正在外放 · 耳机译文排队" }
+
+    @Published var splitContinuous=false { didSet { UserDefaults.standard.set(splitContinuous,forKey:"v31.splitContinuous") } }
+    @Published private(set) var speakerEchoActive=false
+    var splitSupported:Bool { AudioIO.splitSupported }
+    var speakerListeningLabel:String {
+        if speakerAlternating { return alternateChannel == 0 ? "自动交替输出，耳机收听时正常收音" : (speakerEchoActive ? "外放时尝试持续收音，耳机译文暂存" : "防回声暂停收音；外放后自动恢复耳机") }
+        if speakerParallel { return splitContinuous ? "边播边听（实验，依赖 Gemini 回声抑制）" : "外放时暂停收音以防回声，耳机播译文不中断收音" }
+        return speakerEchoActive ? "系统回声消除已启用 · 尝试边播边听" : "外放时暂停收音以防回声，请轮流说话"
+    }
+    func chooseSpeakerSplit(_ enabled:Bool) {
+        guard mode == .speaker, !busy,!paused,!finishing,enabled != speakerSplit else { return }
+        let wasActive=active
+        if wasActive { stop("正在切换输出") }
+        speakerSplit=enabled
+        if wasActive { launch() }
+    }
+    private func gateSpeakerInput() -> Bool {
+        guard mode == .speaker else { return false }
+        if speakerAlternating {
+            return alternateChannel == 1 && !audio.echoCancellationActive && audio.output.recentlyAudible(tailMs:450,channel:1)
+        }
+        if speakerParallel {
+            return !splitContinuous && audio.output.recentlyAudible(tailMs:450,channel:1)
+        }
+        return !audio.echoCancellationActive && audio.output.recentlyAudible(tailMs:450)
+    }
+
     private var speakerMutedFrames = 0
     let audio = AudioIO()
     let media = MediaInput()
@@ -71,8 +126,11 @@ import UIKit
     init() {
         let defaults = UserDefaults.standard
         mode = Mode(rawValue: defaults.string(forKey:"v2.mode") ?? "") ?? .conversation
-        left = Language(rawValue: defaults.string(forKey:"v2.left") ?? "") ?? .chinese
+        left = Language(rawValue: defaults.string(forKey:"v2.left") ?? "") ?? Language.systemDefault
         right = Language(rawValue: defaults.string(forKey:"v2.right") ?? "") ?? .english
+        autoPeer = defaults.object(forKey:"v31.autoPeer") as? Bool ?? true
+        splitContinuous=defaults.bool(forKey:"v31.splitContinuous")
+        preferParallel=defaults.bool(forKey:"v31.preferParallel")
         direct = defaults.bool(forKey:"v2.direct")
         catchUp = defaults.object(forKey:"v31.catchUp") as? Bool ?? false
         swapped = defaults.bool(forKey:"v2.swapped"); mono = defaults.bool(forKey:"v2.mono")
@@ -104,15 +162,21 @@ import UIKit
         })
     }
     func chooseMode(_ value:Mode) {
-        guard value != mode,!busy,!paused else { return }
+        guard value != mode,!busy,!paused,!finishing else { return }
         manualScene=true
+        if value == .speaker, mode != .speaker {
+            speakerSplit = audio.anyHeadphone
+            if speakerSplit && active { stop("正在建立独立双路输出");mode=value;launch();return }
+        }
         if active {
             guard mode.dialog,value.dialog else { return }
+            if mode == .speaker && speakerSplit { stop("正在切换耳机输出");speakerSplit=false;mode=value;launch();return }
             switchDialogOutput(to:value)
         } else { mode=value }
     }
     private func switchDialogOutput(to desired:Mode) {
         let previous=mode
+        speakerSplit=false
         // Speaker is always bidirectional. An ear session may deliberately have
         // only one target; rebuild the network only if the missing target is needed.
         if desired == .speaker && sessions.count != 2 {
@@ -126,7 +190,8 @@ import UIKit
             try audio.start(microphone:true,requireStereo:desired == .conversation && !mono,
                             speaker:desired == .speaker,catchUp:catchUp,
                             requireHeadphones:desired == .conversation,preserveOutput:true)
-            route=audio.routeLabel;headphonesDetected=audio.externalOutput
+            speakerEchoActive=audio.echoCancellationActive
+            route=audio.routeLabel;headphonesDetected=audio.anyHeadphone
             privateHeadphones=desired == .conversation && audio.externalOutput
             status=desired == .speaker ? "已切换手机扬声器" : "已切换双耳同传"
         } catch {
@@ -148,7 +213,7 @@ import UIKit
     }
     private func updateRouteRecommendation() {
         route=audio.routeLabel
-        headphonesDetected=audio.externalOutput
+        if !(active && speakerAlternating && alternateChannel == 1) { headphonesDetected=audio.anyHeadphone }
         if !active && !busy && !paused && !diagnostics && !manualScene && mode.dialog {
             let recommended:Mode = headphonesDetected ? .conversation : .speaker
             if mode != recommended { mode=recommended }
@@ -156,10 +221,11 @@ import UIKit
     }
     func applyControls() {
         let mediaMode = !mode.dialog
+        audio.output.selectPlaybackChannel(speakerAlternating ? alternateChannel : nil)
         let selected = Self.channels(for: mode, direction: direction)
         audio.output.controls(l: Float(leftGain), r: Float(rightGain), swap: mode == .conversation && swapped,
             left: selected.contains(0), right: selected.contains(1),
-            mono: mediaMode || mode == .speaker || (mode == .conversation && mono))
+            mono: mediaMode || (mode == .speaker && !speakerParallel) || (mode == .conversation && mono))
     }
     static func channels(for mode:Mode, direction:Direction) -> [Int] {
         if !mode.dialog { return [0] }
@@ -202,13 +268,85 @@ import UIKit
         return "操作失败（\(e.domain) / \(e.code)）；检查网络、权限或音频设置"
     }
     func start() {
-        stop(); retries = 0; input = CaptionTrack(); translatedLeft = CaptionTrack(); translatedRight = CaptionTrack()
+        stop(); retries = 0; detectedPeer=nil; detector=PeerLanguageDetector(); input = CaptionTrack(); translatedLeft = CaptionTrack(); translatedRight = CaptionTrack()
         launch()
     }
     func resume() { guard paused else { return }; stop(); retries = 0; launch() }
+    static func initialTargets(mode:Mode,direction:Direction,own:Language,manualPeer:Language,automatic:Bool,detected:Language?) -> [(Int,Language)] {
+        let requested=channels(for:mode,direction:direction)
+        guard mode.dialog,automatic else { return requested.map { ($0,$0 == 0 ? own : manualPeer) } }
+        if let peer=detected,!peer.sameSpokenLanguage(as:own) { return requested.map { ($0,$0 == 0 ? own : peer) } }
+        // The incoming stream translates immediately to the user's language.
+        // A right-only conversation still needs an initial silent detector.
+        return [(0,own)]
+    }
+    private func observePeer(code:String?,text:String,epoch:UUID) {
+        guard generation == epoch,active,!finishing,mode.dialog,autoPeer,detectedPeer == nil else { return }
+        guard let detected=detector.observe(code:code,text:text,own:left) else { return }
+        detectedPeer=detected
+        guard Self.channels(for:mode,direction:direction).contains(1),sessions[1] == nil,let key=KeyStore.get() else { return }
+        peerConnecting=true
+        let session=makeSession(channel:1,primary:false,epoch:epoch)
+        sessions[1]=session
+        if !traceChannels.contains(1) { traceChannels.append(1) }
+        peerTask=Task { [weak self] in
+            guard let self=self else { return }
+            do {
+                try await session.connect(key:key,lang:detected,direct:self.direct,fastPhrases:false)
+                guard self.generation == epoch,!Task.isCancelled,!self.finishing else { session.stop();return }
+                self.peerConnecting=false
+                self.status="双向翻译就绪"
+            } catch {
+                guard self.generation == epoch,!Task.isCancelled,!self.finishing else { return }
+                self.stop("识别到 "+detected.label+"，但反向连接失败："+self.safe(error))
+            }
+        }
+    }
+    private func makeSession(channel:Int,primary:Bool,epoch:UUID) -> LiveSession {
+        let session=LiveSession()
+        session.onPCM = { [weak self] pcm in
+            guard let self=self,self.generation == epoch,self.active else { return }
+            guard Self.channels(for:self.mode,direction:self.direction).contains(channel) else { return }
+            self.trace.noteReceived(channel,DispatchTime.now().uptimeNanoseconds)
+            self.audio.output.enqueue(pcm,channel:channel)
+            if !self.finishing && !self.status.contains("正在播放译文") { self.status="正在播放译文" }
+        }
+        session.onFirstVoicedSent = { [weak self] time in
+            guard let self=self,self.generation == epoch else { return }
+            self.trace.noteSent(channel,time)
+        }
+        session.onInterrupted = { [weak self] in
+            guard let self=self,self.generation == epoch else { return }
+            self.audio.output.noteInterruption(channel)
+        }
+        session.onTranscript = { [weak self] a,b in
+            guard let self=self,self.generation == epoch else { return }
+            if primary { self.input.append(a) }
+            if channel == 0 { self.translatedLeft.append(b) } else { self.translatedRight.append(b) }
+        }
+        if channel == 0 {
+            session.onInputLanguage = { [weak self] code,text in self?.observePeer(code:code,text:text,epoch:epoch) }
+        }
+        session.onTurnBoundary = { [weak self] in
+            guard let self=self,self.generation == epoch else { return }
+            if primary { self.input.flush() }
+            if channel == 0 { self.translatedLeft.flush() } else { self.translatedRight.flush() }
+        }
+        session.onGoAway = { [weak self] in
+            guard let self=self,self.generation == epoch,!self.finishing else { return }
+            if self.active { self.beginFinish("服务端要求轮换",restart:self.mode != .external) }
+            else { self.connectionLost("服务端要求轮换",retry:true) }
+        }
+        session.onClosed = { [weak self] reason,retry in
+            guard let self=self,self.generation == epoch else { return }
+            if self.finishing { self.finishFailure=reason;if !retry { self.finishRestart=false };return }
+            self.connectionLost(reason,retry:retry)
+        }
+        return session
+    }
     private func launch() {
         guard let key = KeyStore.get() else { status = "请先保存 API Key"; return }
-        guard !mode.dialog || left != right else { status = "请选择两种不同语言"; return }
+        guard !mode.dialog || autoPeer || !left.sameSpokenLanguage(as:right) else { status = "请选择两种不同语言"; return }
         guard mode != .conversation || !mono || direction != .both else { status = "双耳同声降级请先选择一个翻译方向"; return }
         guard mode != .media || media.loaded else { status = "请选择本地音视频"; return }
         let epoch = generation
@@ -216,7 +354,11 @@ import UIKit
         let isMedia = mode == .media
         let isExternal = mode == .external
         let isSpeaker = mode == .speaker
-        let config: [(Int,Language)] = Self.channels(for:mode,direction:direction).map { ($0, $0 == 0 ? left : right) }
+        let useSplit = isSpeaker && speakerParallel
+        let useAlternate = isSpeaker && speakerAlternating
+        alternateChannel=0
+        self.audio.output.selectPlaybackChannel(useAlternate ? 0 : nil)
+        let config = Self.initialTargets(mode:mode,direction:direction,own:left,manualPeer:right,automatic:autoPeer,detected:detectedPeer)
         trace = FirstAudioTiming()
         latencyBadges = []
         broadcastStats = "尚未启动系统广播"
@@ -238,33 +380,8 @@ import UIKit
                 }
                 // Both sessions establish before microphone/media input starts.
                 for (channel, language) in config {
-                    let session = LiveSession()
+                    let session = self.makeSession(channel:channel,primary:config.first?.0 == channel,epoch:epoch)
                     self.sessions[channel] = session
-                    session.onPCM = { [weak self] pcm in
-                        guard let self = self, self.generation == epoch, self.active else { return }
-                        self.trace.noteReceived(channel,DispatchTime.now().uptimeNanoseconds)
-                        self.audio.output.enqueue(pcm, channel: channel)
-                        if !self.status.contains("正在播放译文") { self.status = "正在播放译文" }
-                    }
-                    session.onFirstVoicedSent = { [weak self] time in
-                        guard let self = self, self.generation == epoch else { return }
-                        self.trace.noteSent(channel,time)
-                    }
-                    session.onInterrupted = { [weak self] in
-                        guard let self = self, self.generation == epoch else { return }
-                        // Translation is not an interruptible voice assistant: preserve already received PCM.
-                        self.audio.output.noteInterruption(channel)
-                    }
-                    session.onTranscript = { [weak self] a,b in
-                        guard let self = self, self.generation == epoch else { return }
-                        if channel == config.first?.0 { self.input.append(a) }
-                        if channel == 0 { self.translatedLeft.append(b) }
-                        else { self.translatedRight.append(b) }
-                    }
-                    session.onClosed = { [weak self] reason, retry in
-                        guard let self = self, self.generation == epoch else { return }
-                        self.connectionLost(reason, retry: retry)
-                    }
                     try await session.connect(key: key, lang: language, direct: self.direct, fastPhrases: false)
                     guard self.generation == epoch, !Task.isCancelled else { session.stop(); return }
                 }
@@ -277,24 +394,23 @@ import UIKit
                 }
                 try self.audio.start(microphone: !isMedia && !isExternal,
                     requireStereo: self.mode == .conversation && !self.mono,
-                    speaker:isSpeaker,external:isExternal,catchUp:self.catchUp,requireHeadphones:self.mode == .conversation)
+                    speaker:isSpeaker && !useAlternate,external:isExternal,catchUp:self.catchUp,requireHeadphones:self.mode == .conversation || useAlternate,split:useSplit,alternate:useAlternate)
+                self.speakerEchoActive=self.audio.echoCancellationActive
                 self.applyControls()
                 self.audio.output.resetTiming()
                 self.traceEngaged = true
                 if isMedia { try self.media.begin() }
-                self.route = self.audio.routeLabel; self.headphonesDetected = self.audio.externalOutput; self.mediaHeadphones = (isMedia || isExternal) && self.audio.externalOutput
+                self.route = self.audio.routeLabel; self.headphonesDetected = self.audio.anyHeadphone; self.mediaHeadphones = (isMedia || isExternal) && self.audio.externalOutput
                 self.privateHeadphones = self.mode == .conversation && self.audio.externalOutput
                 self.active = true; self.busy = false
                 self.broadcastReady = isExternal; self.broadcastStarted = false
                 self.status = isExternal ? "已连接，请点击系统广播按钮" : "真实音频传输中；等待译文"
                 self.tickTask = Task { [weak self] in guard let self = self else { return }; await self.pump(epoch: epoch, isMedia: isMedia, isExternal: isExternal) }
-                let rotateAfter: UInt64 = self.direct ? 55 * 60 : 8 * 60
+                let rotateAfter: UInt64 = self.direct ? 55 * 60 : 28 * 60
                 self.rotation = Task { [weak self] in
                     try? await Task.sleep(nanoseconds: rotateAfter * 1_000_000_000)
                     guard let self = self,!Task.isCancelled,self.generation == epoch else { return }
-                    self.stop(isExternal ? "系统广播会话已到轮换时间，请重新开始" : "已到会话轮换时间")
-                    self.retries = 0
-                    if !isExternal { self.launch() }
+                    self.beginFinish(isExternal ? "系统广播会话到期，请重新开启" : "会话到期，正在重连",restart:!isExternal)
                 }
             } catch {
                 guard self.generation == epoch else { return }
@@ -302,21 +418,60 @@ import UIKit
             }
         }
     }
+    // Compatibility route: private and public PCM stay in separate queues;
+    // never release private PCM until the headphone route has been verified.
+    private func advanceAlternate() throws -> Bool {
+        guard speakerAlternating else { return false }
+        let session=AVAudioSession.sharedInstance()
+        let expectedRoute = alternateChannel == 0 ? audio.externalOutput : session.currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+        guard expectedRoute else { audio.output.allowRendering(false);throw LiveIssue.message("交替输出设备已改变，停止以免误播") }
+        let tail=UInt64(max(450,(session.outputLatency+0.25)*1000))
+        let next=AlternatingOutputPolicy.next(current:alternateChannel,queued:audio.output.snapshot().queued,
+            recentlyAudible:audio.output.recentlyAudible(tailMs:tail,channel:alternateChannel),finishing:finishing)
+        guard next != alternateChannel else { return false }
+        audio.output.allowRendering(false)
+        // Flush only captured PCM while an echo-safe route was active.
+        let gated=gateSpeakerInput()
+        if !finishing {
+            for pcm in audio.stopCapture() {
+                let payload=gated ? Data(repeating:0,count:pcm.count) : pcm
+                for live in sessions.values { live.send(payload,voiced:!gated && pcm.contains(where:{$0 != 0})) }
+            }
+        }
+        alternateChannel=next
+        audio.output.selectPlaybackChannel(next)
+        try audio.start(microphone:true,requireStereo:false,speaker:next == 1,
+            requireHeadphones:next == 0,preserveOutput:true,preferEcho:!finishing,captureEnabled:!finishing,alternate:true)
+        speakerEchoActive=audio.echoCancellationActive
+        route=audio.routeLabel
+        applyControls()
+        if !finishing { status=next == 1 ? "外放正在播放，耳机译文暂存" : "已切回耳机" }
+        return true
+    }
     private func pump(epoch: UUID, isMedia: Bool, isExternal: Bool) async {
         var lastSignal = Date()
-        var finishDeadline: Date?
         let externalDeadline = Date().addingTimeInterval(90)
         var lastRateUpdate = Date.distantPast
         var lastMicFrame = Date()
         var micRestarted = false
         var receivedVoice = false
+        var lastNonzeroMic=Date()
         while !Task.isCancelled, generation == epoch, active {
+            if finishing {
+                do { _=try advanceAlternate() } catch { stop(safe(error));return }
+                if Date().timeIntervalSince(lastTraceUpdate)>=0.5 { refreshTrace() }
+                if finishReady() { return }
+                try? await Task.sleep(nanoseconds:100_000_000)
+                continue
+            }
             do {
+                if try advanceAlternate() { lastMicFrame=Date();lastNonzeroMic=Date();micRestarted=false }
+                if mode == .speaker && speakerParallel && !audio.splitValid { stop("独立音频路由已改变，已停止以免误播");return }
                 let data: [Data]
                 if isExternal {
                     let bs = broadcast.snapshot()
                     if let failure=bs.failure { stop(failure); return }
-                    if bs.ended { stop("系统广播已结束"); return }
+                    if bs.ended { beginFinish("系统广播已结束"); continue }
                     if bs.started {
                         if !broadcastStarted { broadcastStarted = true; status = "系统广播已启动；等待可捕获的音频" }
                         if let last = bs.lastPacket, Date().timeIntervalSince(last) > 8 {
@@ -336,14 +491,15 @@ import UIKit
                         if micRestarted { stop("麦克风未返回 PCM，请检查麦克风权限或音频路由；设置中可看诊断"); return }
                         micRestarted=true; status="麦克风未返回 PCM，正在重建收音引擎"
                         try audio.start(microphone:true,requireStereo:mode == .conversation && !mono,
-                                        speaker:mode == .speaker,catchUp:catchUp,
-                                        requireHeadphones:mode == .conversation,preserveOutput:true)
-                        lastMicFrame=Date(); applyControls()
+                                        speaker:mode == .speaker && (!speakerAlternating || alternateChannel == 1),catchUp:catchUp,
+                                        requireHeadphones:mode == .conversation || (speakerAlternating && alternateChannel == 0),preserveOutput:true,split:mode == .speaker && speakerParallel,preferEcho:false,alternate:speakerAlternating)
+                        speakerEchoActive=audio.echoCancellationActive
+                        lastMicFrame=Date();lastNonzeroMic=Date();applyControls()
                     }
                 }
                 if isMedia { let t = media.player.currentTime().seconds; if t.isFinite { mediaPosition=t } }
                 var energy: Double = 0; var sampleCount = 0
-                let gate = mode == .speaker && audio.output.recentlyAudible(tailMs:450)
+                let gate = gateSpeakerInput()
                 if speakerPlaybackMute != gate { speakerPlaybackMute=gate }
                 for block in data {
                     if gate {
@@ -372,14 +528,22 @@ import UIKit
                 if gate { inputLevel=0; lastSignal=Date() }
                 else if sampleCount > 0 {
                     inputLevel = min(1,sqrt(energy/Double(sampleCount))*4)
-                    if inputLevel > 0.003 { lastSignal = Date() }
+                    if inputLevel > 0.003 { lastSignal = Date();lastNonzeroMic=Date() }
+                    // Some devices deliver silence rather than missing tap callbacks
+                    // when voice processing fails. Recover the raw capture once.
+                    if mode == .speaker && audio.echoCancellationActive && !receivedVoice && !micRestarted && Date().timeIntervalSince(lastNonzeroMic)>8 {
+                        micRestarted=true
+                        status="回声消除收音未检测到声音，切换至兼容麦克风"
+                        try audio.start(microphone:true,requireStereo:false,speaker:true,preserveOutput:true,preferEcho:false,alternate:speakerAlternating)
+                        speakerEchoActive=false;lastMicFrame=Date();lastNonzeroMic=Date();applyControls()
+                    }
                 }
                 if !isMedia && !isExternal && !receivedVoice && Date().timeIntervalSince(lastSignal)>6 && !gate {
                     status="麦克风已启动但未检测到有效人声，请靠近手机说话"
                 }
-                if isMedia && (media.ended || (mediaDuration > 0 && mediaPosition >= mediaDuration-0.05)) && finishDeadline == nil {
-                    for s in sessions.values { s.endInput() }
-                    finishDeadline = Date().addingTimeInterval(6)
+                if isMedia && media.ended {
+                    beginFinish("播放结束")
+                    continue
                 }
                 if Date().timeIntervalSince(lastRateUpdate) >= 0.15 {
                     audio.updateRate(enabled:catchUp,queued:audio.output.snapshot().queued)
@@ -390,9 +554,8 @@ import UIKit
                     input.flushIfIdle(); translatedLeft.flushIfIdle(); translatedRight.flushIfIdle()
                     refreshTrace()
                 }
-                if let finish = finishDeadline, Date() >= finish { stop("播放结束"); return }
-                if Date().timeIntervalSince(lastSignal) > 115 && finishDeadline == nil {
-                    stop("超过 115 秒未检测到有效音频，已停止；可手动重新开始"); return
+                if Date().timeIntervalSince(lastSignal) > 115 {
+                    beginFinish("超过 115 秒未检测到有效音频，已停止");continue
                 }
             } catch { stop(safe(error)); return }
             try? await Task.sleep(nanoseconds: isMedia ? 30_000_000 : 10_000_000)
@@ -405,12 +568,18 @@ import UIKit
         let next = trace.badges(channels:traceChannels, output:snapshot,
                                 now:DispatchTime.now().uptimeNanoseconds, measuring:!final)
         if next != latencyBadges { latencyBadges = next }
-        latencyText = trace.report(channels:traceChannels, output: snapshot,
-                                   ioMs:Int(session.ioBufferDuration*1000), routeMs:Int(session.outputLatency*1000))
-            + "\n变速引擎报告延迟 \(audio.effectLatencyMs) ms · 当前播放速率 \(String(format:"%.2f",audio.rate))×"
-            + "\n"+audio.micReport+"\n"+audio.output.metrics()
-            + (mode == .speaker ? "\n防回声暂停收音 \(speakerMutedFrames*1000/16000) ms" : "")
-            + (mode == .external ? "\n" + broadcastStats : "")
+        let networkLines = sessions.keys.sorted().compactMap { channel -> String? in
+            guard let s=sessions[channel] else { return nil }
+            let target=channel == 0 ? "我的译文" : "对方译文"
+            return "\(target) 上行音频 \(s.sentBytes/32000) 秒 · 丢弃输入帧 \(s.droppedInputFrames) · 下行音频 \(s.returnedBytes/48000) 秒"
+        }.joined(separator:"\n")
+        let base=trace.report(channels:traceChannels,output:snapshot,
+                             ioMs:Int(session.ioBufferDuration*1000),routeMs:Int(session.outputLatency*1000))
+        let playback="变速引擎报告延迟 \(audio.effectLatencyMs) ms · 当前播放速率 \(String(format:"%.2f",audio.rate))×"
+        var details=[base,playback,audio.micReport,audio.output.metrics(),networkLines]
+        if mode == .speaker { details.append(speakerListeningLabel);details.append("防回声暂停收音 \(speakerMutedFrames*1000/16000) ms") }
+        if mode == .external { details.append(broadcastStats) }
+        latencyText=details.joined(separator:"\n")
         lastTraceUpdate = Date()
     }
     private func connectionLost(_ reason: String, retry: Bool) {
@@ -429,17 +598,76 @@ import UIKit
         }
     }
     private func restart() { stop(); launch() }
-    func pause() { guard active || busy else { return }; stop("已暂停"); paused = true }
+    func pause() { guard !finishing,active || busy else { return }; stop("已暂停"); paused = true }
     func didEnterBackground() { if (active || busy) && (mode != .external || !active) { stop("切到后台，已停止上传音频") } }
+    // User-requested normal stop: shut off capture immediately, flush data
+    // already accepted during the authorized session, then drain translated PCM.
+    // Emergency stop/revoked consent/route loss remain immediate.
+    func requestStop() {
+        if finishing || !active { stop();return }
+        beginFinish("已停止")
+    }
+    private func beginFinish(_ result:String,restart:Bool=false) {
+        guard active,!finishing else { return }
+        finishing=true;finishStarted=Date();finishQuietSince=nil;finishResult=result;finishFailure=nil;finishRestart=restart
+        rotation?.cancel();rotation=nil
+        peerTask?.cancel();peerTask=nil
+        if peerConnecting { sessions.removeValue(forKey:1)?.stop();peerConnecting=false }
+        let gated=gateSpeakerInput()
+        let remaining=audio.stopCapture()
+        for pcm in remaining {
+            // Speaker echo must not be uploaded even during the final flush.
+            let block=gated ? Data(repeating:0,count:pcm.count) : pcm
+            let voiced = !gated && pcm.contains(where:{$0 != 0})
+            for session in sessions.values { session.send(block,voiced:voiced) }
+        }
+        if mode == .external {
+            // Consume the already received extension PCM, then revoke the local endpoint.
+            for pcm in broadcast.drain() { for session in sessions.values { session.send(pcm,voiced:pcm.contains(where:{$0 != 0})) } }
+            broadcast.stop();broadcastReady=false;broadcastStarted=false
+        }
+        media.pause();speakerPlaybackMute=false;inputLevel=0
+        for session in sessions.values { session.endInput() }
+        // No new mic or media audio is captured after this point.
+        status=restart ? "会话即将轮换，正播完剩余译文后重连" : "已停止收音，正在等待并播完剩余译文"
+    }
+    private func finishReady() -> Bool {
+        let now=Date()
+        let elapsed=now.timeIntervalSince(finishStarted)
+        let ready=sessions.values.allSatisfy { $0.drainState.ready(now:now) }
+        let empty=audio.output.snapshot().queued.allSatisfy { $0==0 }
+        if ready && empty {
+            if finishQuietSince == nil { finishQuietSince=now }
+            // A sample leaving the source node is not necessarily audible yet.
+            let tail=max(0.6,AVAudioSession.sharedInstance().outputLatency + Double(audio.effectLatencyMs)/1000 + 0.25)
+            if let quiet=finishQuietSince,now.timeIntervalSince(quiet)>=tail {
+                let unresolved = sessions.values.contains { $0.drainState.unresolvedOutput() }
+                let result = finishFailure.map{"结束时连接中断："+$0} ?? (unresolved ? finishResult+"；末句完整性未确认" : finishResult)
+                completeFinish(result);return true
+            }
+        } else { finishQuietSince=nil }
+        if elapsed>=25 {
+            completeFinish(finishFailure.map{"尾段接收失败："+$0} ?? "等待尾段超时，已停止；译文可能不完整")
+            return true
+        }
+        return false
+    }
+    private func completeFinish(_ message:String) {
+        let reconnect=finishRestart
+        stop(message)
+        if reconnect { retries=0;launch() }
+    }
     func stop(_ message: String = "已停止") {
         refreshTrace(final:true); traceEngaged=false
         generation = UUID()
-        active = false; busy = false; paused = false; diagnostics = false
+        active = false; busy = false; paused = false; diagnostics = false; finishing=false;finishRestart=false
+        input.flush();translatedLeft.flush();translatedRight.flush()
         connectTask?.cancel(); connectTask = nil; tickTask?.cancel(); tickTask=nil
         rotation?.cancel(); rotation=nil; diagnosticTask?.cancel(); diagnosticTask=nil
+        peerTask?.cancel();peerTask=nil;peerConnecting=false
         for s in sessions.values { s.stop() }; sessions.removeAll()
         broadcast.stop(); broadcastReady=false; broadcastStarted=false; playbackRate=1
-        media.pause(); audio.stop(); inputLevel = 0; speakerPlaybackMute=false
+        media.pause(); audio.stop(); audio.output.selectPlaybackChannel(nil);alternateChannel=0;inputLevel = 0; speakerPlaybackMute=false;speakerEchoActive=false
         status=message
     }
     private func routeChanged() {
@@ -448,7 +676,9 @@ import UIKit
             stop("耳机或内置麦克风路由已变化；请重新连接后开始")
         }
         if active && !mode.dialog && mediaHeadphones && !audio.externalOutput { stop("媒体耳机已断开，已停止输出和上传") }
-        if active && mode == .speaker && !AVAudioSession.sharedInstance().currentRoute.outputs.contains(where:{$0.portType == .builtInSpeaker}) { stop("扬声器路由失效，请重新开始") }
+        if active && mode == .speaker && speakerParallel && !audio.splitValid { audio.output.allowRendering(false);stop("耳机或双路映射已改变，已停止以避免误播") }
+        if active && speakerAlternating && alternateChannel == 0 && !audio.externalOutput { audio.output.allowRendering(false);stop("耳机输出失效，已停止以免误播") }
+        if active && mode == .speaker && (!speakerAlternating || alternateChannel == 1) && !AVAudioSession.sharedInstance().currentRoute.outputs.contains(where:{$0.portType == .builtInSpeaker}) { stop("扬声器路由失效，请重新开始") }
         if diagnostics && !audio.stereoHeadphones { stop("测试耳机已断开") }
     }
     func load(_ url: URL) {

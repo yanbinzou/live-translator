@@ -79,6 +79,29 @@ enum Language: String, CaseIterable, Identifiable {
     case urdu = "ur"
     case uzbek = "uz"
     case zulu = "zu"
+    // Map regional BCP-47 tags used by iOS and Gemini to supported targets.
+    static func fromCode(_ code: String) -> Language? {
+        let tag=code.replacingOccurrences(of:"_",with:"-").lowercased()
+        let parts=tag.split(separator:"-").map(String.init)
+        guard let base=parts.first else { return nil }
+        if base == "zh" {
+            return parts.contains("hant") || parts.contains("tw") || parts.contains("hk") || parts.contains("mo") ? .traditional : .chinese
+        }
+        if base == "pt" { return parts.dropFirst().contains("pt") ? .portuguesePT : .portugueseBR }
+        if base == "no" || base == "nb" { return .norwegian }
+        if base == "iw" { return .hebrew }
+        if base == "in" { return .indonesian }
+        if base == "tl" { return .filipino }
+        return allCases.first { $0.rawValue.lowercased() == tag } ?? allCases.first { $0.rawValue.lowercased() == base }
+    }
+    static var systemDefault: Language {
+        Locale.preferredLanguages.lazy.compactMap { fromCode($0) }.first ?? .english
+    }
+    func sameSpokenLanguage(as other: Language) -> Bool {
+        self == other ||
+        ([Language.chinese,.traditional].contains(self) && [Language.chinese,.traditional].contains(other)) ||
+        ([Language.portugueseBR,.portuguesePT].contains(self) && [Language.portugueseBR,.portuguesePT].contains(other))
+    }
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -161,6 +184,26 @@ enum Language: String, CaseIterable, Identifiable {
         case .uzbek: return "乌兹别克语"
         case .zulu: return "祖鲁语"
         }
+    }
+}
+
+// Only consume provider-identified input transcripts, never output language.
+// Lock one peer per conversation; ignore brief noise, own language and unknown tags.
+struct PeerLanguageDetector {
+    private var candidate: Language?
+    private var evidence = 0
+    private(set) var locked: Language?
+    mutating func observe(code: String?, text: String, own: Language) -> Language? {
+        guard locked == nil, let code=code, let language=Language.fromCode(code) else { return nil }
+        if language.sameSpokenLanguage(as:own) { candidate=nil; evidence=0; return nil }
+        let letters=text.unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
+        guard letters>0 else { return nil }
+        if candidate != language { candidate=language; evidence=0 }
+        evidence += letters
+        let threshold = [Language.chinese,.traditional,.japanese,.korean].contains(language) ? 3 : 6
+        guard evidence>=threshold else { return nil }
+        locked=language
+        return language
     }
 }
 
@@ -277,6 +320,7 @@ struct CaptionTrack: Equatable {
         guard !pending.isEmpty,let lastUpdate=lastUpdate,now.timeIntervalSince(lastUpdate) >= 1.5 else { return }
         commit();revision &+= 1
     }
+    mutating func flush() { guard !pending.isEmpty else { return };commit();revision &+= 1 }
     private mutating func commit() {
         let line=pending.trimmingCharacters(in:.whitespacesAndNewlines)
         pending=""
