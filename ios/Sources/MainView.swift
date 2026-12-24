@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import ReplayKit
 import UniformTypeIdentifiers
 
 @MainActor struct MainView: View {
@@ -11,22 +12,40 @@ import UniformTypeIdentifiers
     @State private var dragging = false
     @State private var seekValue = 0.0
     @State private var started: Date?
+    @State private var captionChoice=1
     private var engaged: Bool { model.active || model.busy || model.paused }
     var body: some View {
         NavigationView {
             ScrollView {
                 VStack(spacing: 18) {
                     VStack(spacing: 8) {
-                        Text(model.mode == .conversation ? "双耳同传" : "媒体同传").font(.title.bold())
-                        Text(model.mode == .conversation ? "\(model.left.label)  ⇄  \(model.right.label)" : "自动识别 → \(model.left.label)")
+                        Text(model.mode.title).font(.title.bold())
+                        Text(model.mode.dialog ? "\(model.left.label)  ⇄  \(model.right.label)" : "自动识别 → \(model.left.label)")
                             .font(.subheadline).foregroundColor(.secondary)
                         Label(model.status, systemImage: engaged ? "waveform" : "circle")
                             .font(.footnote).foregroundColor(model.active ? .green : .secondary)
                             .multilineTextAlignment(.center).accessibilityIdentifier("status")
                     }.frame(maxWidth: .infinity)
+                    modePicker
+                    if model.mode.dialog {
+                        Label(model.headphonesDetected ? "当前输出：耳机" : "当前未检测到耳机输出",
+                              systemImage:model.headphonesDetected ? "headphones" : "speaker.wave.2")
+                            .font(.caption).foregroundColor(.secondary).frame(maxWidth:.infinity,alignment:.center)
+                    }
+                    if !model.mode.dialog {
+                        Picker("音频来源", selection: Binding(get:{model.mode},set:{model.chooseMode($0)})) {
+                            Text("本地音视频").tag(Translator.Mode.media)
+                            Text("系统广播 · 实验").tag(Translator.Mode.external)
+                        }.pickerStyle(.segmented).disabled(engaged)
+                    }
                     if model.mode == .media { mediaCard }
+                    if model.mode == .external { externalCard }
+                    if model.mode == .speaker {
+                        Label("手机扬声器对话 · 无需分享耳机",systemImage:"speaker.wave.2").font(.callout)
+                            .foregroundColor(.secondary).frame(maxWidth:.infinity,alignment:.leading)
+                    }
                     VStack(spacing: 12) {
-                        Image(systemName: model.mode == .conversation ? "headphones" : "waveform")
+                        Image(systemName: model.mode == .conversation ? "headphones" : (model.mode == .speaker ? "speaker.wave.2" : "waveform"))
                             .font(.system(size: 48, weight: .light)).foregroundColor(.blue)
                         if let started = started, engaged {
                             Text(started, style: .timer).font(.title2.monospacedDigit())
@@ -41,7 +60,7 @@ import UniformTypeIdentifiers
                             Label(engaged ? "停止翻译" : "开始翻译", systemImage: engaged ? "stop.fill" : "play.fill")
                                 .font(.headline).frame(maxWidth: .infinity).padding(12)
                         }.buttonStyle(.borderedProminent).tint(engaged ? .red : .blue)
-                        if engaged {
+                        if engaged && model.mode != .external {
                             Button(model.paused ? "继续" : "暂停") { if model.paused { model.resume() } else { model.pause() } }
                                 .disabled(model.busy)
                         }
@@ -57,14 +76,18 @@ import UniformTypeIdentifiers
                             GainRow(label: model.left.label, value: $model.leftGain)
                             GainRow(label: model.right.label, value: $model.rightGain)
                             Text("对方：\(model.swapped ? "左耳" : "右耳") · \(model.direction.rawValue)").font(.caption).foregroundColor(.secondary)
+                        } else if model.mode == .speaker {
+                            Label("双向译文 · 手机扬声器",systemImage:"speaker.wave.2")
+                            GainRow(label:model.left.label,value:$model.leftGain)
+                            GainRow(label:model.right.label,value:$model.rightGain)
+                            Text("请尽量轮流说话，避免回声。").font(.caption).foregroundColor(.secondary)
                         } else {
-                            GainRow(label: "原声", value: $model.sourceGain)
+                            if model.mode == .media { GainRow(label: "原声", value: $model.sourceGain) }
+                            else { Text("原声音量由系统及来源 App 控制").font(.caption).foregroundColor(.secondary) }
                             GainRow(label: "译文", value: $model.leftGain)
                         }
                     }.playerCard()
-                    transcript("原文", model.input, .primary)
-                    transcript(model.mode == .conversation ? "我的译文" : "译文", model.translatedLeft, .blue)
-                    if model.mode == .conversation { transcript("对方译文", model.translatedRight, .green) }
+                    captionPanel
                     Text("字幕仅保留在本次会话内 · 音频直接发往 Google").font(.caption).foregroundColor(.secondary)
                 }.padding(20).frame(maxWidth: 640).frame(maxWidth: .infinity)
             }.background(Color(UIColor.systemGroupedBackground))
@@ -75,17 +98,54 @@ import UniformTypeIdentifiers
             .sheet(isPresented: $settings) { SettingsView(model: model, consent: $consent, introDone: $introDone) }
             .onAppear { if !introDone || !model.keySaved || !consent { settings = true } }
             .onChange(of: engaged) { running in if running { started = Date() } else { started = nil } }
+            .onChange(of:model.mode) { value in if !value.dialog && captionChoice == 2 { captionChoice=1 } }
             .fileImporter(isPresented:$importer, allowedContentTypes:[.audio,.movie], allowsMultipleSelection:false) { result in
                 if case .success(let urls) = result, let url = urls.first { model.load(url) }
             }
         }.navigationViewStyle(.stack)
+    }
+    private var modePicker: some View {
+        HStack(spacing:8) {
+            modeTile(.conversation,"双耳同传","headphones",model.mode == .conversation)
+            modeTile(.speaker,"扬声器","speaker.wave.2",model.mode == .speaker)
+            modeTile(.media,"媒体翻译","play.rectangle",!model.mode.dialog)
+        }
+    }
+    private func modeTile(_ mode:Translator.Mode,_ label:String,_ symbol:String,_ selected:Bool) -> some View {
+        Button {
+            if model.mode != mode { model.chooseMode(mode) }
+        } label: {
+            VStack(spacing:6) {
+                Image(systemName:symbol).font(.title3)
+                Text(label).font(.caption.bold()).lineLimit(1)
+            }.padding(.vertical,12).frame(maxWidth:.infinity)
+                .foregroundColor(selected ? .white : .blue)
+                .background(selected ? Color.blue : Color(UIColor.secondarySystemGroupedBackground))
+                .cornerRadius(13)
+        }.buttonStyle(.plain).disabled(engaged && !(model.active && model.mode.dialog && mode.dialog)).accessibilityLabel(label).accessibilityIdentifier("mode-"+mode.rawValue).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+    private var externalCard: some View {
+        VStack(alignment:.leading,spacing:10) {
+            Label("系统音频 · 实验",systemImage:"record.circle").font(.headline)
+            Text("开始翻译并连接成功后，点击广播按钮，在系统弹窗选择 Live Translator，再离开本应用播放允许捕获的媒体。").font(.caption)
+            if model.broadcastReady {
+                HStack {
+                    Text(model.broadcastStarted ? "广播进行中" : "开启系统广播")
+                    Spacer()
+                    SystemBroadcastPicker().frame(width:48,height:48)
+                }
+                Text(model.broadcastStats).font(.caption.monospacedDigit())
+            }
+            Text("不采集屏幕图像或外部麦克风；iOS 可能限制音频、后台运行或捕获到本机译音。仅翻译有授权的内容。停止翻译后，请在控制中心停止系统广播。").font(.caption).foregroundColor(.secondary)
+            Text("需要保持广播扩展与主应用一致的 App Group 签名；如果系统不显示广播入口或无法连接，请使用本地媒体模式。").font(.caption2).foregroundColor(.secondary)
+        }.playerCard()
     }
     private var latencyCard: some View {
         VStack(alignment:.leading, spacing:12) {
             HStack {
                 Label("翻译延迟",systemImage:"clock").font(.subheadline.bold())
                 Spacer()
-                Text(model.active ? "实时监测" : "首音 / 积压").font(.caption).foregroundColor(.secondary)
+                Text(model.active ? String(format:"%.2f× 播放",model.playbackRate) : "首音 / 积压").font(.caption).foregroundColor(.secondary)
             }
             ForEach(latencyChannels,id:\.self) { channel in
                 let badge = model.latencyBadges.first { $0.channel == channel }
@@ -100,16 +160,17 @@ import UniformTypeIdentifiers
                     latencyValue("播放积压",queue,color: (queue ?? 0) >= 1000 ? .orange : .primary)
                 }.accessibilityElement(children:.combine)
             }
-            Text("首译音为本次首次有效输入至本机渲染；连续讲话时仅播放积压实时更新。").font(.caption2).foregroundColor(.secondary)
+            Text("首译音为本次首次有效输入至播放引擎；积压是本机队列，不代表逐句延迟或蓝牙实际延迟。").font(.caption2).foregroundColor(.secondary)
         }.playerCard()
     }
     private var latencyChannels: [Int] {
-        if model.mode == .media || model.direction == .left { return [0] }
+        if !model.mode.dialog || model.direction == .left { return [0] }
         if model.direction == .right { return [1] }
         return model.swapped ? [1,0] : [0,1]
     }
     private func latencyChannelName(_ channel:Int) -> String {
-        if model.mode == .media { return "译音" }
+        if !model.mode.dialog { return "译音" }
+        if model.mode == .speaker { return channel == 0 ? "我的译文" : "对方译文" }
         if model.mono { return "双耳" }
         return (channel == 0) != model.swapped ? "左耳" : "右耳"
     }
@@ -133,11 +194,23 @@ import UniformTypeIdentifiers
         }.playerCard()
     }
     private func time(_ value: Double) -> String { let n = Int(max(0,value));return String(format:"%02d:%02d",n/60,n%60) }
-    private func transcript(_ title: String, _ content: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.caption.bold()).foregroundColor(.secondary)
-            Text(content.isEmpty ? "等待语音…" : content).foregroundColor(content.isEmpty ? .secondary : color).textSelection(.enabled)
-        }.frame(maxWidth:.infinity, alignment:.leading).playerCard()
+    private var captionPanel: some View {
+        VStack(spacing:12) {
+            HStack { Label("实时字幕",systemImage:"text.alignleft").font(.subheadline.bold());Spacer() }
+            #if DEBUG
+            if model.captionLayoutPreview {
+                Text("字幕样式预览 · 示例文本，非真实翻译").font(.caption.bold()).foregroundColor(.orange)
+            }
+            #endif
+            Picker("字幕",selection:$captionChoice) {
+                Text("原文").tag(0)
+                Text(model.mode.dialog ? "我的译文" : "译文").tag(1)
+                if model.mode.dialog { Text("对方译文").tag(2) }
+            }.pickerStyle(.segmented)
+            if captionChoice == 0 { RollingCaptionCard(title:"原文",track:model.input,color:.primary).id(0) }
+            else if captionChoice == 2 && model.mode.dialog { RollingCaptionCard(title:"对方译文",track:model.translatedRight,color:.green).id(2) }
+            else { RollingCaptionCard(title:model.mode.dialog ? "我的译文" : "译文",track:model.translatedLeft,color:.blue).id(1) }
+        }.playerCard()
     }
 }
 
@@ -184,18 +257,20 @@ import UniformTypeIdentifiers
                 }
                 if introDone || page == 1 {
                     Section(header: Text("2 · 默认场景与语言")) {
-                        Toggle("快速短语翻译（实验）", isOn:$model.fastPhrases).disabled(engaged)
-                        Text("优先较短的完整语义片段，不主动截断语音；关闭可与原始模式比较。").font(.caption)
-                        Picker("模式", selection:$model.mode) { ForEach(Translator.Mode.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
-                        Picker(model.mode == .media ? "译文语言" : "我的语言", selection:$model.left) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
-                        if model.mode == .conversation {
+                        Toggle("智能追赶播放",isOn:$model.catchUp).disabled(engaged)
+                        Text("积压时自动逐渐加速至 1.20×，保持音调，不主动删除译文；可关闭与原速比较。").font(.caption)
+                        Picker("模式", selection:Binding(get:{model.mode},set:{model.chooseMode($0)})) { ForEach(Translator.Mode.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
+                        Picker(!model.mode.dialog ? "译文语言" : "我的语言", selection:$model.left) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
+                        if model.mode.dialog {
                             Picker("对方语言", selection:$model.right) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
                             Picker("翻译方向", selection:$model.direction) { ForEach(Translator.Direction.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
-                            Toggle("双耳同声（仅单方向）", isOn:$model.mono).disabled(engaged)
-                            Toggle("交换左右耳", isOn:$model.swapped)
-                            Button("测试左右耳分离") { model.testChannels() }.disabled(engaged)
-                            Text("两人各戴一只耳机，关闭系统单声道/空间音频。\n当前输出：\(model.route)").font(.caption)
-                        } else { Text("iOS 仅翻译本应用导入的非 DRM 媒体，不能通用捕获其他 App 音频。").font(.caption) }
+                            if model.mode == .conversation {
+                                Toggle("双耳同声（仅单方向）", isOn:$model.mono).disabled(engaged)
+                                Toggle("交换左右耳", isOn:$model.swapped)
+                                Button("测试左右耳分离") { model.testChannels() }.disabled(engaged)
+                                Text("两人各戴一只耳机，关闭系统单声道/空间音频。\n当前输出：\(model.route)").font(.caption)
+                            } else { Text("双向译文通过手机扬声器播出。耳机与外放独立分流需兼容系统与硬件，暂不承诺。").font(.caption) }
+                        } else { Text("本地媒体支持独立音量。系统广播为实验功能，必须亲自授权，受 iOS 与内容保护限制。").font(.caption) }
                     }
                 }
                 if introDone {
@@ -209,7 +284,7 @@ import UniformTypeIdentifiers
                         if page == 0 { Button("下一步") { page=1 }.disabled(!model.keySaved || !consent || engaged) }
                         else {
                             Button("完成，开始使用") { introDone=true;dismiss() }
-                                .disabled(model.mode == .conversation && (model.left == model.right || (model.mono && model.direction == .both)))
+                                .disabled(model.mode.dialog && (model.left == model.right || (model.mode == .conversation && model.mono && model.direction == .both)))
                             Button("上一步") { page=0 }
                         }
                     }
@@ -228,4 +303,56 @@ struct GainRow: View {
 }
 private extension View {
     func playerCard() -> some View { padding(16).frame(maxWidth:.infinity,alignment:.leading).background(Color(UIColor.secondarySystemGroupedBackground)).cornerRadius(18) }
+}
+
+struct SystemBroadcastPicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
+        let picker = RPSystemBroadcastPickerView(frame:.zero)
+        picker.preferredExtension = (Bundle.main.bundleIdentifier ?? "com.yanbinzou.livetranslator") + ".broadcast"
+        picker.showsMicrophoneButton = false
+        return picker
+    }
+    func updateUIView(_ uiView: RPSystemBroadcastPickerView,context:Context) {}
+}
+
+
+private struct RollingCaptionCard: View {
+    let title:String
+    let track:CaptionTrack
+    let color:Color
+    @State private var follow=true
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack {
+                Text(title).font(.caption.bold()).foregroundColor(.secondary)
+                Spacer()
+                if !follow { Button("回到最新") { follow=true }.font(.caption) }
+            }
+            if track.visibleRows.isEmpty {
+                Text("等待语音…").foregroundColor(.secondary)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:10) {
+                            ForEach(track.visibleRows) { row in
+                                let latest = track.visibleRows.last?.id == row.id
+                                Text(row.text).font(latest ? .body.weight(.semibold) : .body)
+                                    .foregroundColor(latest ? color : Color.secondary)
+                                    .frame(maxWidth:.infinity,alignment:.leading)
+                                    .padding(.vertical,4).textSelection(.enabled).id(row.id)
+                            }
+                            Color.clear.frame(height:1).id("latest")
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }
+                    .frame(height:150)
+                    .simultaneousGesture(DragGesture(minimumDistance:12).onChanged { _ in follow=false })
+                    .onAppear { proxy.scrollTo("latest",anchor:.bottom) }
+                    .onChange(of:track.revision) { _ in
+                        if follow { proxy.scrollTo("latest",anchor:.bottom) }
+                    }
+                    .onChange(of:follow) { value in if value { proxy.scrollTo("latest",anchor:.bottom) } }
+                }
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
 }

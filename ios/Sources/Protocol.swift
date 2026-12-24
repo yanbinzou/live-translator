@@ -240,3 +240,49 @@ struct PCMFramer {
         return result
     }
 }
+
+
+// Streaming transcription fragments are deltas, not complete sentences.
+// Segment at punctuation or readable length. Never claim phrase timings;
+// the visual segmentation is independent of the PCM playback buffer.
+struct CaptionRow: Identifiable,Equatable {
+    let id:Int
+    let text:String
+}
+struct CaptionTrack: Equatable {
+    private(set) var rows:[CaptionRow] = []
+    private(set) var pending = ""
+    private(set) var revision = 0
+    private var nextID = 0
+    private var lastUpdate:Date?
+    var visibleRows:[CaptionRow] {
+        let current=pending.trimmingCharacters(in:.whitespacesAndNewlines)
+        return current.isEmpty ? rows : rows + [CaptionRow(id:nextID,text:current)]
+    }
+    mutating func append(_ fragment:String, now:Date = Date()) {
+        guard !fragment.isEmpty else { return }
+        for c in fragment {
+            // English full stops are only split once whitespace arrives, avoiding 3.14.
+            if c.isWhitespace,pending.last == "." { commit() }
+            if c.isNewline { commit(); continue }
+            if pending.isEmpty && c.isWhitespace { continue }
+            pending.append(c)
+            let cjk=c.unicodeScalars.contains { (0x2E80...0x9FFF).contains($0.value) || (0xAC00...0xD7AF).contains($0.value) }
+            if "。！？!?；;".contains(c) || (pending.count >= 36 && cjk) ||
+                (pending.count >= 55 && c.isWhitespace) || pending.count >= 85 { commit() }
+        }
+        lastUpdate=now;revision &+= 1
+    }
+    mutating func flushIfIdle(now:Date = Date()) {
+        guard !pending.isEmpty,let lastUpdate=lastUpdate,now.timeIntervalSince(lastUpdate) >= 1.5 else { return }
+        commit();revision &+= 1
+    }
+    private mutating func commit() {
+        let line=pending.trimmingCharacters(in:.whitespacesAndNewlines)
+        pending=""
+        if !line.isEmpty {
+            rows.append(CaptionRow(id:nextID,text:line));nextID &+= 1
+            if rows.count>60 { rows.removeFirst(rows.count-60) }
+        }
+    }
+}

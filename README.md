@@ -39,3 +39,8 @@
 ## License
 
 Original project source: MIT. See [LICENSE](LICENSE). Third-party dependencies retain their respective licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [docs/licenses](docs/licenses/). Google Gemini and platform SDKs are subject to their own terms.
+
+
+## iOS 0.3.0
+
+新增首页三场景、无耳机扬声器对话、智能追赶播放及实验性 ReplayKit 系统音频翻译。详情、实机限制、App Group 签名和验收步骤：[iOS 0.3.0 使用与测试说明](docs/ios-0.3.0.md)。

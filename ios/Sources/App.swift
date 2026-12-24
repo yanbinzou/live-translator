@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
     var body: some Scene {
         WindowGroup {
             MainView(model: model)
-                .onChange(of: phase) { value in if value == .background { model.stop("切到后台，已停止上传音频") } }
+                .onChange(of: phase) { value in if value == .background { model.didEnterBackground() } }
         }
     }
 }

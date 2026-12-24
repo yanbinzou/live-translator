@@ -2,6 +2,56 @@ import XCTest
 @testable import LiveTranslator
 
 final class ProtocolTests: XCTestCase {
+    func testCatchUpRateBoundariesAndRecovery() {
+        XCTAssertEqual(CatchUpRate.target(queuedSamples:[2400,0],enabled:true),1)
+        XCTAssertGreaterThan(CatchUpRate.target(queuedSamples:[24000,12000],enabled:true),1.05)
+        XCTAssertLessThanOrEqual(CatchUpRate.target(queuedSamples:[48000,0],enabled:true),1.2)
+        var rate:Float=1
+        for _ in 0..<20 { rate=CatchUpRate.next(current:rate,queuedSamples:[48000,0],enabled:true) }
+        XCTAssertEqual(rate,1.2,accuracy:0.001)
+        for _ in 0..<20 { rate=CatchUpRate.next(current:rate,queuedSamples:[0,0],enabled:true) }
+        XCTAssertEqual(rate,1,accuracy:0.001)
+    }
+    func testBroadcastPacketsAuthenticateAndValidatePCM() {
+        let token=UUID().uuidString,pcm=Data(repeating:2,count:3200)
+        let packet=CapturePacket.encode(token:token,kind:CapturePacket.pcm,sequence:42,data:pcm)
+        let decoded=CapturePacket.decode(packet,token:token)
+        XCTAssertEqual(decoded?.sequence,42);XCTAssertEqual(decoded?.data,pcm)
+        XCTAssertNil(CapturePacket.decode(packet,token:UUID().uuidString))
+        XCTAssertNil(CapturePacket.decode(Data(packet.dropLast()),token:token))
+        XCTAssertNotNil(CapturePacket.decode(CapturePacket.encode(token:token,kind:CapturePacket.finish,sequence:42),token:token))
+        XCTAssertNil(CapturePacket.decode(CapturePacket.encode(token:token,kind:CapturePacket.heartbeat,sequence:42,data:Data([1])),token:token))
+    }
+    @MainActor func testSpeakerModeRoutingAndMediaClassification() async {
+        XCTAssertTrue(Translator.Mode.conversation.dialog)
+        XCTAssertTrue(Translator.Mode.speaker.dialog)
+        XCTAssertFalse(Translator.Mode.media.dialog)
+        XCTAssertFalse(Translator.Mode.external.dialog)
+        let ring=StereoQueue()
+        ring.controls(l:1,r:1,swap:false,left:true,right:true,mono:true)
+        ring.enqueue(Data([1,0]),channel:0);ring.enqueue(Data([2,0]),channel:1)
+        var l=[Float](repeating:0,count:1),r=l
+        l.withUnsafeMutableBufferPointer { lp in r.withUnsafeMutableBufferPointer { rp in
+            ring.render(left:lp.baseAddress!,right:rp.baseAddress!,frames:1)
+        }}
+        XCTAssertEqual(l,r); XCTAssertEqual(l[0],Float(3)/32768)
+    }
+    func testStreamingCaptionSegmentationAndIdleFlush() {
+        var track=CaptionTrack()
+        let t=Date(timeIntervalSince1970:100)
+        track.append("你好，今天",now:t)
+        track.append("去哪里？我想",now:t)
+        track.append("买东西。",now:t)
+        XCTAssertEqual(track.visibleRows.map(\.text),["你好，今天去哪里？","我想买东西。"])
+        track.append("价格是3.14元",now:t)
+        XCTAssertEqual(track.visibleRows.last?.text,"价格是3.14元")
+        track.flushIfIdle(now:t.addingTimeInterval(2))
+        XCTAssertEqual(track.rows.last?.text,"价格是3.14元")
+        XCTAssertEqual(track.pending,"")
+        for _ in 0..<70 { track.append("下一段。",now:t) }
+        XCTAssertEqual(track.rows.count,60)
+        XCTAssertEqual(Set(track.rows.map(\.id)).count,60)
+    }
     func testFraming() {
         var framer = PCMFramer()
         XCTAssertTrue(framer.append(Data(repeating: 1,count: 1000)).isEmpty)

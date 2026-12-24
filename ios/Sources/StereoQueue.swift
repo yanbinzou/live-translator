@@ -67,3 +67,20 @@ final class StereoQueue {
         }
     }
 }
+
+// Gradual, bounded, pitch-preserving playback rate controller. The actual time
+// stretch is performed by AVAudioUnitTimePitch; neither samples nor phrases
+// are deleted by this controller. The existing bounded ring protects overload.
+enum CatchUpRate {
+    static func target(queuedSamples: [Int], enabled: Bool) -> Float {
+        guard enabled else { return 1 }
+        let ms = Double(queuedSamples.max() ?? 0) / 24
+        if ms < 450 { return 1 }
+        return Float(min(1.20,1 + (ms-450)/6500))
+    }
+    static func next(current: Float, queuedSamples: [Int], enabled: Bool) -> Float {
+        let desired = target(queuedSamples:queuedSamples,enabled:enabled)
+        if !enabled || desired == 1 { return max(1,current-0.045) }
+        return min(1.20,max(1,current + min(0.025,max(-0.045,desired-current))))
+    }
+}

@@ -11,16 +11,45 @@ targets:
     type: application
     platform: iOS
     sources: [Sources]
+    info:
+      path: LiveTranslator-Info.plist
+      properties:
+        UIBackgroundModes: [audio]
+        NSMicrophoneUsageDescription: "麦克风音频将直接发送给 Google 进行实时翻译。"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+    dependencies:
+      - target: LiveTranslatorBroadcast
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yanbinzou.livetranslator
-        MARKETING_VERSION: "0.2.2"
-        CURRENT_PROJECT_VERSION: "4"
+        MARKETING_VERSION: "0.3.0"
+        CURRENT_PROJECT_VERSION: "5"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_ENTITLEMENTS: AppGroups.entitlements
         INFOPLIST_KEY_NSMicrophoneUsageDescription: "麦克风音频将直接发送给 Google 进行实时翻译。"
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+  LiveTranslatorBroadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Broadcast/SampleHandler.swift
+      - Sources/BroadcastBridge.swift
+      - Sources/Protocol.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yanbinzou.livetranslator.broadcast
+        MARKETING_VERSION: "0.3.0"
+        CURRENT_PROJECT_VERSION: "5"
+        INFOPLIST_FILE: Broadcast/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        CODE_SIGN_ENTITLEMENTS: AppGroups.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
   LiveTranslatorTests:
     type: bundle.unit-test
     platform: iOS

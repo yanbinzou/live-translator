@@ -46,6 +46,9 @@ final class MicCapture {
     let output = StereoQueue()
     private var engine = AVAudioEngine()
     private var source: AVAudioSourceNode?
+    private var timePitch: AVAudioUnitTimePitch?
+    private(set) var rate: Float = 1
+    var effectLatencyMs: Int { Int((timePitch?.latency ?? 0)*1000) }
     private var mic: MicCapture?
     var micActive: Bool { mic != nil }
     var routeLabel: String {
@@ -60,25 +63,33 @@ final class MicCapture {
         AVAudioSession.sharedInstance().outputNumberOfChannels >= 2 && externalOutput && !UIAccessibility.isMonoAudioEnabled
     }
     var builtInMic: Bool { AVAudioSession.sharedInstance().currentRoute.inputs.contains { $0.portType == .builtInMic } }
-    func start(microphone: Bool, requireStereo: Bool) throws {
-        stop()
+    func start(microphone: Bool, requireStereo: Bool, speaker: Bool = false, external: Bool = false, catchUp: Bool = false, requireHeadphones: Bool = false, preserveOutput: Bool = false) throws {
+        stop(clearOutput:!preserveOutput)
         let session = AVAudioSession.sharedInstance()
         if microphone {
-            try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])
+            if speaker {
+                try session.setCategory(.playAndRecord, mode:.voiceChat, options:[.defaultToSpeaker])
+            } else {
+                try session.setCategory(.playAndRecord, mode:.default, options:[.allowBluetoothA2DP])
+            }
         } else {
-            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setCategory(.playback, mode:.default, options:external ? [.mixWithOthers] : [])
         }
         // This is a preference, not a guaranteed Bluetooth latency. Unsupported routes keep their defaults.
         try? session.setPreferredIOBufferDuration(0.01)
         try session.setActive(true)
+        if speaker { try session.overrideOutputAudioPort(.speaker) }
+        else if microphone { try? session.overrideOutputAudioPort(.none) }
         if microphone, let input = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
             try session.setPreferredInput(input)
         }
         if requireStereo && session.maximumOutputNumberOfChannels >= 2 {
             try? session.setPreferredOutputNumberOfChannels(2)
         }
-        if requireStereo && !stereoHeadphones { stop(); throw LiveIssue.message("未检测到双声道耳机；请连接立体声耳机或选择双耳同声") }
-        if microphone && !builtInMic { stop(); throw LiveIssue.message("手机内置麦克风不可用，请断开耳机麦克风通话模式") }
+        if requireStereo && !stereoHeadphones { stop(clearOutput:!preserveOutput); throw LiveIssue.message("未检测到双声道耳机；请连接立体声耳机或选择双耳同声") }
+        if microphone && !builtInMic { stop(clearOutput:!preserveOutput); throw LiveIssue.message("手机内置麦克风不可用，请断开耳机麦克风通话模式") }
+        if requireHeadphones && !externalOutput { stop(clearOutput:!preserveOutput); throw LiveIssue.message("未检测到耳机输出，请在控制中心选择耳机") }
+        if speaker { try engine.inputNode.setVoiceProcessingEnabled(true) }
         let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 2)!
         let ring = output
         let node = AVAudioSourceNode(format: format) { _, _, frames, buffers in
@@ -92,27 +103,41 @@ final class MicCapture {
             return noErr
         }
         source = node
-        engine.attach(node); engine.connect(node, to: engine.mainMixerNode, format: format)
+        engine.attach(node)
+        if catchUp {
+            let pitch = AVAudioUnitTimePitch()
+            pitch.pitch = 0; pitch.rate = 1
+            timePitch = pitch; engine.attach(pitch)
+            engine.connect(node,to:pitch,format:format)
+            engine.connect(pitch,to:engine.mainMixerNode,format:format)
+        } else { engine.connect(node, to: engine.mainMixerNode, format: format) }
         if microphone {
             let input = engine.inputNode
             let inputFormat = input.outputFormat(forBus: 0)
             guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0, let capture = MicCapture(input: inputFormat) else {
-                stop(); throw LiveIssue.message("麦克风 PCM 转换初始化失败")
+                stop(clearOutput:!preserveOutput); throw LiveIssue.message("麦克风 PCM 转换初始化失败")
             }
             mic = capture
             input.installTap(onBus: 0, bufferSize: 512, format: inputFormat) { buffer, _ in capture.feed(buffer) }
         }
         do { engine.prepare(); try engine.start() }
-        catch { stop(); throw LiveIssue.message("音频引擎启动失败") }
-        if requireStereo && !stereoHeadphones { stop(); throw LiveIssue.message("当前输出退化为非立体声") }
-        if microphone && !builtInMic { stop(); throw LiveIssue.message("内置麦克风路由切换失败") }
+        catch { stop(clearOutput:!preserveOutput); throw LiveIssue.message("音频引擎启动失败") }
+        if requireStereo && !stereoHeadphones { stop(clearOutput:!preserveOutput); throw LiveIssue.message("当前输出退化为非立体声") }
+        if microphone && !builtInMic { stop(clearOutput:!preserveOutput); throw LiveIssue.message("内置麦克风路由切换失败") }
+        if requireHeadphones && !externalOutput { stop(clearOutput:!preserveOutput); throw LiveIssue.message("耳机输出路由失效") }
     }
     func drain() -> [Data] { mic?.drain() ?? [] }
-    func stop() {
+    func updateRate(enabled: Bool, queued: [Int]) {
+        guard let pitch = timePitch else { rate = 1; return }
+        rate = CatchUpRate.next(current:rate,queuedSamples:queued,enabled:enabled)
+        pitch.rate = rate
+    }
+    func stop(clearOutput: Bool = true) {
         if let capture = mic { capture.invalidate(); engine.inputNode.removeTap(onBus: 0); mic = nil }
         engine.stop()
         if let source = source { engine.detach(source); self.source = nil }
-        output.clear()
+        if let pitch = timePitch { engine.detach(pitch); timePitch = nil }; rate = 1
+        if clearOutput { output.clear() }
         engine = AVAudioEngine()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }

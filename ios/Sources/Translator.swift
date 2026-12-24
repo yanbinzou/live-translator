@@ -4,12 +4,23 @@ import SwiftUI
 import UIKit
 
 @MainActor final class Translator: ObservableObject {
-    enum Mode: String, CaseIterable { case conversation = "面对面", media = "本地媒体" }
+    enum Mode: String, CaseIterable {
+        case conversation = "面对面", speaker = "扬声器对话", media = "本地媒体", external = "系统音频"
+        var dialog: Bool { self == .conversation || self == .speaker }
+        var title: String {
+            switch self { case .conversation:return "双耳同传";case .speaker:return "扬声器对话";case .media,.external:return "媒体翻译" }
+        }
+    }
     enum Direction: String, CaseIterable { case both = "自动双向", left = "译给我", right = "译给对方" }
     @Published var mode: Mode = .conversation { didSet { UserDefaults.standard.set(mode.rawValue, forKey: "v2.mode");  } }
     @Published var left: Language = .chinese { didSet { UserDefaults.standard.set(left.rawValue, forKey: "v2.left");  } }
     @Published var right: Language = .english { didSet { UserDefaults.standard.set(right.rawValue, forKey: "v2.right");  } }
-    @Published var fastPhrases = true { didSet { UserDefaults.standard.set(fastPhrases, forKey: "v2.fastPhrases") } }
+    @Published var catchUp = true { didSet { UserDefaults.standard.set(catchUp,forKey:"v3.catchUp") } }
+    @Published private(set) var playbackRate: Float = 1
+    @Published private(set) var broadcastReady = false
+    @Published private(set) var broadcastStarted = false
+    @Published private(set) var broadcastStats = "尚未启动系统广播"
+    private let broadcast = BroadcastReceiver()
     @Published var latencyText = "开始一段新会话后显示统计"
     @Published private(set) var latencyBadges: [AudioLatencyBadge] = []
     @Published var direct = false { didSet { UserDefaults.standard.set(direct, forKey: "v2.direct");  } }
@@ -24,10 +35,15 @@ import UIKit
     @Published var active = false
     @Published var busy = false
     @Published var paused = false
-    @Published var input = ""
-    @Published var translatedLeft = ""
-    @Published var translatedRight = ""
+    #if DEBUG
+    private(set) var captionLayoutPreview = false
+    #endif
+    @Published private(set) var input = CaptionTrack()
+    @Published private(set) var translatedLeft = CaptionTrack()
+    @Published private(set) var translatedRight = CaptionTrack()
     @Published var route = ""
+    @Published private(set) var headphonesDetected = false
+    private var manualScene = false
     @Published var mediaName = ""
     @Published var mediaPosition: Double = 0
     @Published var mediaDuration: Double = 0
@@ -44,6 +60,7 @@ import UIKit
     private var observers: [NSObjectProtocol] = []
     private var diagnostics = false
     private var mediaHeadphones = false
+    private var privateHeadphones = false
     private var trace = FirstAudioTiming()
     private var traceChannels: [Int] = []
     private var lastTraceUpdate = Date.distantPast
@@ -55,12 +72,21 @@ import UIKit
         left = Language(rawValue: defaults.string(forKey:"v2.left") ?? "") ?? .chinese
         right = Language(rawValue: defaults.string(forKey:"v2.right") ?? "") ?? .english
         direct = defaults.bool(forKey:"v2.direct")
-        fastPhrases = defaults.object(forKey:"v2.fastPhrases") as? Bool ?? true
+        catchUp = defaults.object(forKey:"v3.catchUp") as? Bool ?? true
         swapped = defaults.bool(forKey:"v2.swapped"); mono = defaults.bool(forKey:"v2.mono")
         direction = Direction(rawValue:defaults.string(forKey:"v2.direction") ?? "") ?? .both
         leftGain = defaults.object(forKey:"v2.leftGain") as? Double ?? 1
         rightGain = defaults.object(forKey:"v2.rightGain") as? Double ?? 1
         sourceGain = defaults.object(forKey:"v2.sourceGain") as? Double ?? 0.1
+        updateRouteRecommendation()
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--caption-layout-preview") {
+            captionLayoutPreview = true
+            input.append("请问，这个多少钱？我想买两个。可以刷卡吗？")
+            translatedLeft.append("你好，欢迎光临。这个商品一千日元。可以使用信用卡付款。")
+            translatedRight.append("すみません、これはいくらですか？二つ買いたいです。カードは使えますか？")
+        }
+        #endif
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.routeChanged() }
@@ -75,11 +101,57 @@ import UIKit
             }
         })
     }
+    func chooseMode(_ value:Mode) {
+        guard value != mode,!busy,!paused else { return }
+        manualScene=true
+        if active {
+            guard mode.dialog,value.dialog else { return }
+            switchDialogOutput(to:value)
+        } else { mode=value }
+    }
+    private func switchDialogOutput(to desired:Mode) {
+        let previous=mode
+        // The session and queued PCM are retained; briefly rebuild only the local
+        // audio graph. iOS can reject the requested route or change its format.
+        audio.stop(clearOutput:false)
+        mode=desired; applyControls()
+        do {
+            try audio.start(microphone:true,requireStereo:desired == .conversation && !mono,
+                            speaker:desired == .speaker,catchUp:catchUp,
+                            requireHeadphones:desired == .conversation,preserveOutput:true)
+            route=audio.routeLabel;headphonesDetected=audio.externalOutput
+            privateHeadphones=desired == .conversation && audio.externalOutput
+            status=desired == .speaker ? "已切换手机扬声器" : "已切换双耳同传"
+        } catch {
+            // Fail closed for private output, never fall through to loudspeaker.
+            audio.stop(clearOutput:false); mode=previous; applyControls()
+            if desired == .conversation {
+                // Returning to the previously selected speaker mode after an explicit
+                // private-mode request could expose speech. Stop the session instead.
+                stop("无法切换到耳机，已停止；请在控制中心选择耳机后开始")
+                return
+            }
+            do {
+                try audio.start(microphone:true,requireStereo:!mono,speaker:false,
+                                catchUp:catchUp,requireHeadphones:true,preserveOutput:true)
+                route=audio.routeLabel;headphonesDetected=audio.externalOutput
+                privateHeadphones=true;status="扬声器切换失败；仍使用耳机"
+            } catch { stop("音频路由切换失败，已停止") }
+        }
+    }
+    private func updateRouteRecommendation() {
+        route=audio.routeLabel
+        headphonesDetected=audio.externalOutput
+        if !active && !busy && !paused && !diagnostics && !manualScene && mode.dialog {
+            let recommended:Mode = headphonesDetected ? .conversation : .speaker
+            if mode != recommended { mode=recommended }
+        }
+    }
     func applyControls() {
-        let isMedia = mode == .media
-        audio.output.controls(l: Float(leftGain), r: Float(rightGain), swap: !isMedia && swapped,
-            left: isMedia || direction != .right, right: !isMedia && direction != .left,
-            mono: isMedia || mono)
+        let mediaMode = !mode.dialog
+        audio.output.controls(l: Float(leftGain), r: Float(rightGain), swap: mode == .conversation && swapped,
+            left: mediaMode || direction != .right, right: !mediaMode && direction != .left,
+            mono: mediaMode || mode == .speaker || (mode == .conversation && mono))
     }
     func saveKey(_ key: String) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -101,7 +173,7 @@ import UIKit
         connectTask = Task { [weak self] in
             do {
                 guard let self = self else { return }
-                try await session.connect(key: key, lang: self.left, direct: self.direct, fastPhrases: self.fastPhrases)
+                try await session.connect(key: key, lang: self.left, direct: self.direct, fastPhrases: false)
                 guard self.generation == epoch else { return }
                 self.stop("连接握手成功；尚未验证实际语音")
             } catch {
@@ -111,26 +183,30 @@ import UIKit
         }
     }
     private func safe(_ error: Error) -> String {
+        if let issue = error as? BroadcastError { return issue.localizedDescription }
         if let issue = error as? LiveIssue { return issue.localizedDescription }
         return "网络、权限或音频操作失败（详见系统设置）"
     }
     func start() {
-        stop(); retries = 0; input = ""; translatedLeft = ""; translatedRight = ""
+        stop(); retries = 0; input = CaptionTrack(); translatedLeft = CaptionTrack(); translatedRight = CaptionTrack()
         launch()
     }
     func resume() { guard paused else { return }; stop(); retries = 0; launch() }
     private func launch() {
         guard let key = KeyStore.get() else { status = "请先保存 API Key"; return }
-        guard mode != .conversation || left != right else { status = "请选择两种不同语言"; return }
+        guard !mode.dialog || left != right else { status = "请选择两种不同语言"; return }
         guard mode != .conversation || !mono || direction != .both else { status = "双耳同声降级请先选择一个翻译方向"; return }
         guard mode != .media || media.loaded else { status = "请选择本地音视频"; return }
         let epoch = generation
         busy = true; paused = false; status = "正在连接 Gemini Live..."
         let isMedia = mode == .media
-        let config: [(Int,Language)] = isMedia ? [(0,left)] :
+        let isExternal = mode == .external
+        let isSpeaker = mode == .speaker
+        let config: [(Int,Language)] = !mode.dialog ? [(0,left)] :
             (direction == .left ? [(0,left)] : (direction == .right ? [(1,right)] : [(0,left),(1,right)]))
         trace = FirstAudioTiming()
         latencyBadges = []
+        broadcastStats = "尚未启动系统广播"
         traceChannels = config.map { $0.0 }
         latencyText = "正在建立连接，尚未采集音频"
         lastTraceUpdate = .distantPast
@@ -138,7 +214,7 @@ import UIKit
         connectTask = Task { [weak self] in
             guard let self = self else { return }
             do {
-                if !isMedia {
+                if !isMedia && !isExternal {
                     let allowed = await withCheckedContinuation { (continuation: CheckedContinuation<Bool,Never>) in
                         AVAudioSession.sharedInstance().requestRecordPermission { continuation.resume(returning: $0) }
                     }
@@ -153,6 +229,7 @@ import UIKit
                         guard let self = self, self.generation == epoch, self.active else { return }
                         self.trace.noteReceived(channel,DispatchTime.now().uptimeNanoseconds)
                         self.audio.output.enqueue(pcm, channel: channel)
+                        if !self.status.contains("正在播放译文") { self.status = "正在播放译文" }
                     }
                     session.onFirstVoicedSent = { [weak self] time in
                         guard let self = self, self.generation == epoch else { return }
@@ -164,32 +241,44 @@ import UIKit
                     }
                     session.onTranscript = { [weak self] a,b in
                         guard let self = self, self.generation == epoch else { return }
-                        if channel == config.first?.0 { self.input = String((self.input+a).suffix(4000)) }
-                        if channel == 0 { self.translatedLeft = String((self.translatedLeft+b).suffix(4000)) }
-                        else { self.translatedRight = String((self.translatedRight+b).suffix(4000)) }
+                        if channel == config.first?.0 { self.input.append(a) }
+                        if channel == 0 { self.translatedLeft.append(b) }
+                        else { self.translatedRight.append(b) }
                     }
                     session.onClosed = { [weak self] reason, retry in
                         guard let self = self, self.generation == epoch else { return }
                         self.connectionLost(reason, retry: retry)
                     }
-                    try await session.connect(key: key, lang: language, direct: self.direct, fastPhrases: self.fastPhrases)
+                    try await session.connect(key: key, lang: language, direct: self.direct, fastPhrases: false)
                     guard self.generation == epoch, !Task.isCancelled else { session.stop(); return }
                 }
                 guard self.generation == epoch else { return }
-                try self.audio.start(microphone: !isMedia, requireStereo: !isMedia && !self.mono)
+                if isExternal {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void,Error>) in
+                        self.broadcast.start { result in continuation.resume(with:result) }
+                    }
+                    guard self.generation == epoch,!Task.isCancelled else { self.broadcast.stop(); return }
+                }
+                try self.audio.start(microphone: !isMedia && !isExternal,
+                    requireStereo: self.mode == .conversation && !self.mono,
+                    speaker:isSpeaker,external:isExternal,catchUp:self.catchUp,requireHeadphones:self.mode == .conversation)
                 self.applyControls()
                 self.audio.output.resetTiming()
                 self.traceEngaged = true
                 if isMedia { try self.media.begin() }
-                self.route = self.audio.routeLabel; self.mediaHeadphones = isMedia && self.audio.externalOutput; self.active = true; self.busy = false; self.status = "真实音频传输中；等待译文"
-                self.tickTask = Task { [weak self] in guard let self = self else { return }; await self.pump(epoch: epoch, isMedia: isMedia) }
+                self.route = self.audio.routeLabel; self.headphonesDetected = self.audio.externalOutput; self.mediaHeadphones = (isMedia || isExternal) && self.audio.externalOutput
+                self.privateHeadphones = self.mode == .conversation && self.audio.externalOutput
+                self.active = true; self.busy = false
+                self.broadcastReady = isExternal; self.broadcastStarted = false
+                self.status = isExternal ? "已连接，请点击系统广播按钮" : "真实音频传输中；等待译文"
+                self.tickTask = Task { [weak self] in guard let self = self else { return }; await self.pump(epoch: epoch, isMedia: isMedia, isExternal: isExternal) }
                 let rotateAfter: UInt64 = self.direct ? 55 * 60 : 8 * 60
                 self.rotation = Task { [weak self] in
                     try? await Task.sleep(nanoseconds: rotateAfter * 1_000_000_000)
                     guard let self = self,!Task.isCancelled,self.generation == epoch else { return }
-                    self.stop("已到会话轮换时间")
+                    self.stop(isExternal ? "系统广播会话已到轮换时间，请重新开始" : "已到会话轮换时间")
                     self.retries = 0
-                    self.launch()
+                    if !isExternal { self.launch() }
                 }
             } catch {
                 guard self.generation == epoch else { return }
@@ -197,13 +286,30 @@ import UIKit
             }
         }
     }
-    private func pump(epoch: UUID, isMedia: Bool) async {
+    private func pump(epoch: UUID, isMedia: Bool, isExternal: Bool) async {
         var lastSignal = Date()
         var finishDeadline: Date?
+        let externalDeadline = Date().addingTimeInterval(90)
+        var lastRateUpdate = Date.distantPast
         while !Task.isCancelled, generation == epoch, active {
             do {
                 let data: [Data]
-                if isMedia { data = try media.drain() } else { data = audio.drain() }
+                if isExternal {
+                    let bs = broadcast.snapshot()
+                    if bs.ended { stop("系统广播已结束"); return }
+                    if bs.started {
+                        if !broadcastStarted { broadcastStarted = true; status = "系统广播已启动；等待可捕获的音频" }
+                        if let last = bs.lastPacket, Date().timeIntervalSince(last) > 8 {
+                            stop("广播中断，请返回应用重新开启"); return
+                        }
+                    } else if Date() > externalDeadline { stop("未开启系统广播"); return }
+                    data = broadcast.drain()
+                    if Date().timeIntervalSince(lastTraceUpdate) >= 0.5 {
+                        broadcastStats = "已接收 \(bs.received) 个 PCM 帧 · 丢包 \(bs.lost) · 积压丢弃 \(bs.dropped)"
+                        if bs.started && bs.received == 0 { status = "系统广播已开启；尚无可捕获的声音" }
+                        else if bs.started && !status.contains("正在播放译文") { status = "系统音频传输中；等待译文" }
+                    }
+                } else if isMedia { data = try media.drain() } else { data = audio.drain() }
                 if isMedia { let t = media.player.currentTime().seconds; if t.isFinite { mediaPosition=t } }
                 var energy: Double = 0; var sampleCount = 0
                 for block in data {
@@ -227,7 +333,15 @@ import UIKit
                     for s in sessions.values { s.endInput() }
                     finishDeadline = Date().addingTimeInterval(6)
                 }
-                if Date().timeIntervalSince(lastTraceUpdate) >= 0.5 { refreshTrace() }
+                if Date().timeIntervalSince(lastRateUpdate) >= 0.15 {
+                    audio.updateRate(enabled:catchUp,queued:audio.output.snapshot().queued)
+                    if playbackRate != audio.rate { playbackRate=audio.rate }
+                    lastRateUpdate=Date()
+                }
+                if Date().timeIntervalSince(lastTraceUpdate) >= 0.5 {
+                    input.flushIfIdle(); translatedLeft.flushIfIdle(); translatedRight.flushIfIdle()
+                    refreshTrace()
+                }
                 if let finish = finishDeadline, Date() >= finish { stop("播放结束"); return }
                 if Date().timeIntervalSince(lastSignal) > 115 && finishDeadline == nil {
                     stop("超过 115 秒未检测到有效音频，已停止；可手动重新开始"); return
@@ -245,11 +359,13 @@ import UIKit
         if next != latencyBadges { latencyBadges = next }
         latencyText = trace.report(channels:traceChannels, output: snapshot,
                                    ioMs:Int(session.ioBufferDuration*1000), routeMs:Int(session.outputLatency*1000))
+            + "\n变速引擎报告延迟 \(audio.effectLatencyMs) ms · 当前播放速率 \(String(format:"%.2f",audio.rate))×"
+            + (mode == .external ? "\n" + broadcastStats : "")
         lastTraceUpdate = Date()
     }
     private func connectionLost(_ reason: String, retry: Bool) {
         stop(reason)
-        if retry && retries < 3 {
+        if retry && mode != .external && retries < 3 {
             retries += 1
             let delay = UInt64(1 << retries)
             status = reason + "；\(delay) 秒后重连 \(retries)/3"
@@ -264,6 +380,7 @@ import UIKit
     }
     private func restart() { stop(); launch() }
     func pause() { guard active || busy else { return }; stop("已暂停"); paused = true }
+    func didEnterBackground() { if mode != .external || !active { stop("切到后台，已停止上传音频") } }
     func stop(_ message: String = "已停止") {
         refreshTrace(final:true); traceEngaged=false
         generation = UUID()
@@ -271,15 +388,17 @@ import UIKit
         connectTask?.cancel(); connectTask = nil; tickTask?.cancel(); tickTask=nil
         rotation?.cancel(); rotation=nil; diagnosticTask?.cancel(); diagnosticTask=nil
         for s in sessions.values { s.stop() }; sessions.removeAll()
+        broadcast.stop(); broadcastReady=false; broadcastStarted=false; playbackRate=1
         media.pause(); audio.stop(); inputLevel = 0
         status=message
     }
     private func routeChanged() {
-        route = audio.routeLabel
-        if active && mode == .conversation && (!audio.builtInMic || (!mono && !audio.stereoHeadphones)) {
+        updateRouteRecommendation()
+        if active && mode == .conversation && (!audio.builtInMic || (!mono && !audio.stereoHeadphones) || (privateHeadphones && !audio.externalOutput)) {
             stop("耳机或内置麦克风路由已变化；请重新连接后开始")
         }
-        if active && mode == .media && mediaHeadphones && !audio.externalOutput { stop("媒体耳机已断开，已停止输出和上传") }
+        if active && !mode.dialog && mediaHeadphones && !audio.externalOutput { stop("媒体耳机已断开，已停止输出和上传") }
+        if active && mode == .speaker && !AVAudioSession.sharedInstance().currentRoute.outputs.contains(where:{$0.portType == .builtInSpeaker}) { stop("扬声器路由失效，请重新开始") }
         if diagnostics && !audio.stereoHeadphones { stop("测试耳机已断开") }
     }
     func load(_ url: URL) {
@@ -295,7 +414,7 @@ import UIKit
         let resume = active
         stop("正在跳转...")
         let epoch = generation
-        mediaPosition = pos; input=""; translatedLeft=""; translatedRight=""
+        mediaPosition = pos; input=CaptionTrack(); translatedLeft=CaptionTrack(); translatedRight=CaptionTrack()
         media.seek(pos) { [weak self] in
             guard let self = self,self.generation == epoch else { return }
             self.status="跳转完成"; if resume { self.launch() }
