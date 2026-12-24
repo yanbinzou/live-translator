@@ -1,0 +1,136 @@
+name: Build Live Translator V1
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live-translator-v1-build
+  cancel-in-progress: false
+jobs:
+  android:
+    name: Android SDK 35 / Debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack exact source snapshot
+        run: |
+          test -f Live_Translator_V1_Source.zip
+          unzip -t Live_Translator_V1_Source.zip
+          mkdir source
+          unzip -q Live_Translator_V1_Source.zip -d source
+          test -f source/android/settings.gradle.kts
+          sha256sum Live_Translator_V1_Source.zip
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Android SDK
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+          java -version
+          gradle --version
+      - name: Unit tests and actual Android build
+        working-directory: source/android
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - name: Validate and prepare APK
+        run: |
+          mkdir -p artifacts
+          apk=source/android/app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk"
+          cp "$apk" artifacts/Live-Translator-V1-Android-debug.apk
+          cd artifacts && sha256sum *.apk > SHA256SUMS.android.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Live-Translator-V1-Android
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Android-unit-test-results
+          path: source/android/app/build/test-results/
+          if-no-files-found: warn
+          retention-days: 7
+  ios:
+    name: iOS unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack exact source snapshot
+        run: |
+          test -f Live_Translator_V1_Source.zip
+          unzip -t Live_Translator_V1_Source.zip
+          mkdir source
+          unzip -q Live_Translator_V1_Source.zip -d source
+          shasum -a 256 Live_Translator_V1_Source.zip
+      - name: Select Xcode and project
+        working-directory: source/ios
+        run: |
+          xcodebuild -version
+          if test -f project.yml; then
+            command -v xcodegen >/dev/null || brew install xcodegen
+            xcodegen generate
+          fi
+          test -d LiveTranslator.xcodeproj
+          xcodebuild -list -project LiveTranslator.xcodeproj
+      - name: Build unsigned arm64 device application
+        working-directory: source/ios
+        run: |
+          set -o pipefail
+          xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build-ios \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build | tee build-ios.log
+      - name: Test on available simulator
+        working-directory: source/ios
+        run: |
+          set -o pipefail
+          UDID="$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for vs in d.values() for x in vs if x["isAvailable"] and x["name"].startswith("iPhone")))')"
+          xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -configuration Debug \
+            -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath build-tests \
+            -resultBundlePath test-results.xcresult CODE_SIGNING_ALLOWED=NO test | tee simulator-tests.log
+      - name: Validate app and package unsigned IPA
+        working-directory: source/ios
+        run: |
+          set -eu
+          APP="build-ios/Build/Products/Release-iphoneos/LiveTranslator.app"
+          test -d "$APP"
+          EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          lipo "$APP/$EXE" -verify_arch arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")" = com.yanbinzou.livetranslator
+          python3 - "$APP/Info.plist" <<'PY'
+          import sys, plistlib
+          with open(sys.argv[1], 'rb') as f: p=plistlib.load(f)
+          minimum=p['MinimumOSVersion']
+          assert tuple(map(int,minimum.split('.'))) <= (15,6), minimum
+          assert p.get('CFBundleSupportedPlatforms',[''])[0]=='iPhoneOS',p.get('CFBundleSupportedPlatforms')
+          print('minimum OS',minimum,'bundle',p['CFBundleIdentifier'])
+          PY
+          mkdir -p Payload "../../artifacts"
+          cp -R "$APP" Payload/
+          zip -qry "../../artifacts/Live-Translator-V1-iOS-unsigned.ipa" Payload
+          cd ../../artifacts
+          shasum -a 256 *.ipa > SHA256SUMS.ios.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Live-Translator-V1-iOS-unsigned
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iOS-build-test-logs
+          path: |
+            source/ios/build-ios.log
+            source/ios/simulator-tests.log
+            source/ios/test-results.xcresult
+          if-no-files-found: warn
+          retention-days: 7
