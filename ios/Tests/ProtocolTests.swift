@@ -9,6 +9,39 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(framer.append(Data(repeating: 3,count: 3216)).map { $0.count }, [3200])
         XCTAssertEqual(framer.pending.count, 16)
     }
+    func testFastPhraseOptInAndTiming() {
+        XCTAssertNil(Wire.setup(.english)["systemInstruction"])
+        let tuned = Wire.setup(.english, fastPhrases: true)
+        XCTAssertEqual(tuned["model"] as? String, "models/gemini-4-live-translate")
+        XCTAssertNotNil(tuned["systemInstruction"])
+        var trace = FirstAudioTiming()
+        trace.noteInput(100_000_000)
+        trace.noteInput(200_000_000)
+        trace.noteSent(0,150_000_000)
+        trace.noteReceived(0,900_000_000)
+        trace.noteReceived(0,2_000_000_000)
+        XCTAssertEqual(FirstAudioTiming.ms(trace.input,trace.sent[0]),50)
+        XCTAssertEqual(FirstAudioTiming.ms(trace.sent[0],trace.received[0]),750)
+        XCTAssertNil(FirstAudioTiming.ms(trace.sent[1],trace.received[1]))
+        XCTAssertNil(FirstAudioTiming.ms(100,1))
+    }
+    func testRenderTimingAndOverflowSnapshot() {
+        let ring = StereoQueue()
+        ring.enqueue(Data([1,0]),channel:1)
+        XCTAssertEqual(ring.snapshot().queued,[0,1])
+        XCTAssertNil(ring.snapshot().firstRender[1])
+        var l=[Float](repeating:0,count:1),r=l
+        l.withUnsafeMutableBufferPointer { lp in r.withUnsafeMutableBufferPointer { rp in
+            ring.render(left:lp.baseAddress!,right:rp.baseAddress!,frames:1)
+        }}
+        XCTAssertNotNil(ring.snapshot().firstRender[1])
+        XCTAssertNil(ring.snapshot().firstRender[0])
+        ring.enqueue(Data(repeating:0,count:96002),channel:0)
+        XCTAssertEqual(ring.snapshot().dropped[0],1)
+        ring.resetTiming()
+        XCTAssertNil(ring.snapshot().firstRender[1])
+        XCTAssertEqual(ring.snapshot().dropped,[0,0])
+    }
     func testAllDocumentedLanguages() {
         XCTAssertEqual(Language.allCases.count,78)
         XCTAssertEqual(Set(Language.allCases.map { $0.rawValue }).count,78)
