@@ -1,0 +1,105 @@
+name: Capture iOS interface
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact source commit or branch to preview
+        required: true
+        default: '5472225f8933239b018efd5031291912de829d0c'
+permissions:
+  contents: read
+jobs:
+  screenshots:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - name: Add temporary UI screenshot harness
+        working-directory: ios
+        run: |
+          set -eu
+          mkdir -p PreviewUITests
+          cat > PreviewUITests/PreviewUITests.swift <<'SWIFT'
+          import XCTest
+
+          final class PreviewUITests: XCTestCase {
+              private func capture(_ name: String) {
+                  let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                  a.name = name
+                  a.lifetime = .keepAlways
+                  add(a)
+              }
+              func testCaptureActualScreens() {
+                  continueAfterFailure = false
+                  let app = XCUIApplication()
+                  app.launch()
+                  let later = app.buttons["稍后"]
+                  XCTAssertTrue(later.waitForExistence(timeout: 30))
+                  capture("01-First-use")
+                  later.tap()
+                  let start = app.buttons.matching(NSPredicate(format:"label CONTAINS %@", "开始翻译")).firstMatch
+                  XCTAssertTrue(start.waitForExistence(timeout: 15))
+                  capture("02-Home")
+                  app.swipeUp()
+                  capture("03-Home-scroll")
+              }
+          }
+          SWIFT
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('project.yml')
+          s=p.read_text()
+          harness='''  PreviewUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources: [PreviewUITests]
+              dependencies:
+                - target: LiveTranslator
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.yanbinzou.livetranslator.previewuitests
+                  GENERATE_INFOPLIST_FILE: YES
+                  TEST_TARGET_NAME: LiveTranslator
+          '''
+          assert '\nschemes:' in s
+          s=s.replace('\nschemes:', '\n'+harness+'schemes:',1)
+          s=s.replace('LiveTranslatorTests: [test]','LiveTranslatorTests: [test]\n        PreviewUITests: [test]')
+          s=s.replace('targets: [LiveTranslatorTests]','targets: [LiveTranslatorTests, PreviewUITests]')
+          p.write_text(s)
+          PY
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+      - name: Boot simulator and capture actual UI
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          UDID="$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; v=[x for vs in d.values() for x in vs if x["isAvailable"] and x["name"].startswith("iPhone")]; print(next((x["udid"] for x in v if x["name"]=="iPhone 16 Pro"),v[0]["udid"]))')"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl ui "$UDID" appearance light
+          xcrun simctl status_bar "$UDID" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState unplugged --batteryLevel 100 || true
+          xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -configuration Debug \
+            -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath build-preview \
+            -resultBundlePath preview-results.xcresult CODE_SIGNING_ALLOWED=NO \
+            -parallel-testing-enabled NO -only-testing:PreviewUITests test | tee preview-test.log
+      - name: Export actual screenshot attachments
+        if: always()
+        working-directory: ios
+        run: |
+          mkdir -p ../preview-artifacts
+          if test -d preview-results.xcresult; then
+            xcrun xcresulttool export attachments --path preview-results.xcresult --output-path ../preview-artifacts
+          fi
+          if test -f preview-test.log; then cp preview-test.log ../preview-artifacts/; fi
+          git rev-parse HEAD > ../preview-artifacts/source-commit.txt
+          find ../preview-artifacts -type f
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iOS-actual-interface-screenshots
+          path: preview-artifacts/
+          if-no-files-found: error
+          retention-days: 7
