@@ -9,6 +9,21 @@ final class StereoQueue {
     private var swapped = false
     private var enabled = [true,true]
     private var mono = false
+    private var firstRender: [UInt64?] = [nil, nil]
+    private var dropped = [0,0]
+    struct Snapshot {
+        let queued: [Int]
+        let firstRender: [UInt64?]
+        let dropped: [Int]
+    }
+    func resetTiming() {
+        lock.lock(); defer { lock.unlock() }
+        firstRender = [nil,nil]; dropped = [0,0]
+    }
+    func snapshot() -> Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        return Snapshot(queued: count, firstRender: firstRender, dropped: dropped)
+    }
     func controls(l: Float, r: Float, swap: Bool, left: Bool, right: Bool, mono: Bool) {
         lock.lock(); defer { lock.unlock() }
         gains = [l,r]; swapped = swap; enabled = [left,right]; self.mono = mono
@@ -21,7 +36,7 @@ final class StereoQueue {
         data.withUnsafeBytes { bytes in
             for i in stride(from: 0, to: bytes.count - bytes.count % 2, by: 2) {
                 let s = Int16(bitPattern: UInt16(bytes[i]) | (UInt16(bytes[i+1]) << 8))
-                if count[channel] == n { head[channel] = (head[channel]+1)%n; count[channel]-=1 }
+                if count[channel] == n { head[channel] = (head[channel]+1)%n; count[channel]-=1; dropped[channel]+=1 }
                 samples[channel][(head[channel]+count[channel])%n] = Float(s)/32768
                 count[channel]+=1
             }
@@ -39,11 +54,11 @@ final class StereoQueue {
         for i in 0..<frames {
             var a: Float = 0, b: Float = 0
             if count[0] > 0 {
-                if enabled[0] { a = samples[0][head[0]] * gains[0] }
+                if enabled[0] { a = samples[0][head[0]] * gains[0]; if firstRender[0] == nil { firstRender[0] = DispatchTime.now().uptimeNanoseconds } }
                 head[0]=(head[0]+1)%samples[0].count; count[0]-=1
             }
             if count[1] > 0 {
-                if enabled[1] { b = samples[1][head[1]] * gains[1] }
+                if enabled[1] { b = samples[1][head[1]] * gains[1]; if firstRender[1] == nil { firstRender[1] = DispatchTime.now().uptimeNanoseconds } }
                 head[1]=(head[1]+1)%samples[1].count; count[1]-=1
             }
             if mono { let mixed = max(-1,min(1,a+b)); left[i]=mixed; right[i]=mixed }

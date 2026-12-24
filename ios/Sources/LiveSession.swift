@@ -16,7 +16,9 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
     private var tx: Task<Void, Never>?
     private var shutdown = false
     private(set) var ready = false
-    private var outgoing: [Data] = []
+    private var outgoing: [(data: Data, voiced: Bool)] = []
+    private var voicedSent = false
+    var onFirstVoicedSent: ((UInt64) -> Void)?
     private var setupWait: CheckedContinuation<Void, Error>?
     private var setupTimer: Task<Void, Never>?
     private var inputEnded = false
@@ -34,8 +36,8 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
         cfg.urlCredentialStorage = nil
         network = URLSession(configuration: cfg, delegate: protector, delegateQueue: nil)
     }
-    func connect(key: String, lang: Language, direct: Bool) async throws {
-        let setup = Wire.setup(lang)
+    func connect(key: String, lang: Language, direct: Bool, fastPhrases: Bool = false) async throws {
+        let setup = Wire.setup(lang, fastPhrases: fastPhrases)
         let base = "wss://\(Wire.host)/ws/google.ai.generativelanguage.v1beta.GenerativeService."
         var request: URLRequest
         if direct {
@@ -119,10 +121,10 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
         }
     }
     // Cap 1 second of unsubmitted input. Drop oldest complete chunks instead of increasing delay.
-    func send(_ pcm: Data) {
+    func send(_ pcm: Data, voiced: Bool = false) {
         guard ready, !shutdown, !inputEnded, pcm.count > 0, pcm.count <= 3200, pcm.count % 2 == 0 else { return }
         if outgoing.count >= 10 { outgoing.removeFirst() }
-        outgoing.append(pcm)
+        outgoing.append((pcm, voiced))
         if tx == nil {
             tx = Task { [weak self] in
                 guard let self = self else { return }
@@ -130,7 +132,11 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
                 do {
                     while !self.shutdown, !self.outgoing.isEmpty, let ws = self.socket {
                         let block = self.outgoing.removeFirst()
-                        try await ws.send(.string(try Wire.text(Wire.pcm(block))))
+                        try await ws.send(.string(try Wire.text(Wire.pcm(block.data))))
+                        if block.voiced && !self.voicedSent && !self.shutdown {
+                            self.voicedSent = true
+                            self.onFirstVoicedSent?(DispatchTime.now().uptimeNanoseconds)
+                        }
                     }
                     if self.inputEnded, !self.shutdown, let ws = self.socket {
                         try await ws.send(.string("{\"realtimeInput\":{\"audioStreamEnd\":true}}"))

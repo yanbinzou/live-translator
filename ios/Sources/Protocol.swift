@@ -172,11 +172,15 @@ enum LiveIssue: LocalizedError {
 enum Wire {
     static let model = "models/gemini-4-live-translate"
     static let host = "generativelanguage.googleapis.com"
-    static func setup(_ lang: Language) -> [String: Any] {
-        ["model": model, "inputAudioTranscription": [:] as [String: Any],
+    static func setup(_ lang: Language, fastPhrases: Bool = false) -> [String: Any] {
+        var result: [String: Any] = ["model": model, "inputAudioTranscription": [:] as [String: Any],
          "outputAudioTranscription": [:] as [String: Any],
          "generationConfig": ["responseModalities": ["AUDIO"],
           "translationConfig": ["targetLanguageCode": lang.rawValue, "echoTargetLanguage": false]]]
+        if fastPhrases {
+            result["systemInstruction"] = ["parts": [["text": "Translate incrementally in short meaningful phrases as soon as their meaning is clear, during continuous speech. Keep the meaning accurate and complete; do not omit facts or invent content."]]]
+        }
+        return result
     }
     static func pcm(_ data: Data) -> [String: Any] {
         ["realtimeInput": ["audio": ["mimeType": "audio/pcm;rate=16000", "data": data.base64EncodedString()]]]

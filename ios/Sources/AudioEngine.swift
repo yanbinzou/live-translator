@@ -68,6 +68,8 @@ final class MicCapture {
         } else {
             try session.setCategory(.playback, mode: .default, options: [])
         }
+        // This is a preference, not a guaranteed Bluetooth latency. Unsupported routes keep their defaults.
+        try? session.setPreferredIOBufferDuration(0.01)
         try session.setActive(true)
         if microphone, let input = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
             try session.setPreferredInput(input)
@@ -98,7 +100,7 @@ final class MicCapture {
                 stop(); throw LiveIssue.message("麦克风 PCM 转换初始化失败")
             }
             mic = capture
-            input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in capture.feed(buffer) }
+            input.installTap(onBus: 0, bufferSize: 512, format: inputFormat) { buffer, _ in capture.feed(buffer) }
         }
         do { engine.prepare(); try engine.start() }
         catch { stop(); throw LiveIssue.message("音频引擎启动失败") }

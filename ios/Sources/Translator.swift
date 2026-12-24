@@ -9,6 +9,8 @@ import UIKit
     @Published var mode: Mode = .conversation { didSet { UserDefaults.standard.set(mode.rawValue, forKey: "v2.mode");  } }
     @Published var left: Language = .chinese { didSet { UserDefaults.standard.set(left.rawValue, forKey: "v2.left");  } }
     @Published var right: Language = .english { didSet { UserDefaults.standard.set(right.rawValue, forKey: "v2.right");  } }
+    @Published var fastPhrases = true { didSet { UserDefaults.standard.set(fastPhrases, forKey: "v2.fastPhrases") } }
+    @Published var latencyText = "开始一段新会话后显示统计"
     @Published var direct = false { didSet { UserDefaults.standard.set(direct, forKey: "v2.direct");  } }
     @Published var swapped = false { didSet { UserDefaults.standard.set(swapped, forKey: "v2.swapped"); applyControls() } }
     @Published var mono = false { didSet { UserDefaults.standard.set(mono, forKey: "v2.mono"); applyControls() } }
@@ -41,6 +43,10 @@ import UIKit
     private var observers: [NSObjectProtocol] = []
     private var diagnostics = false
     private var mediaHeadphones = false
+    private var trace = FirstAudioTiming()
+    private var traceChannels: [Int] = []
+    private var lastTraceUpdate = Date.distantPast
+    private var traceEngaged = false
 
     init() {
         let defaults = UserDefaults.standard
@@ -48,6 +54,7 @@ import UIKit
         left = Language(rawValue: defaults.string(forKey:"v2.left") ?? "") ?? .chinese
         right = Language(rawValue: defaults.string(forKey:"v2.right") ?? "") ?? .english
         direct = defaults.bool(forKey:"v2.direct")
+        fastPhrases = defaults.object(forKey:"v2.fastPhrases") as? Bool ?? true
         swapped = defaults.bool(forKey:"v2.swapped"); mono = defaults.bool(forKey:"v2.mono")
         direction = Direction(rawValue:defaults.string(forKey:"v2.direction") ?? "") ?? .both
         leftGain = defaults.object(forKey:"v2.leftGain") as? Double ?? 1
@@ -93,7 +100,7 @@ import UIKit
         connectTask = Task { [weak self] in
             do {
                 guard let self = self else { return }
-                try await session.connect(key: key, lang: self.left, direct: self.direct)
+                try await session.connect(key: key, lang: self.left, direct: self.direct, fastPhrases: self.fastPhrases)
                 guard self.generation == epoch else { return }
                 self.stop("连接握手成功；尚未验证实际语音")
             } catch {
@@ -121,6 +128,11 @@ import UIKit
         let isMedia = mode == .media
         let config: [(Int,Language)] = isMedia ? [(0,left)] :
             (direction == .left ? [(0,left)] : (direction == .right ? [(1,right)] : [(0,left),(1,right)]))
+        trace = FirstAudioTiming()
+        traceChannels = config.map { $0.0 }
+        latencyText = "正在建立连接，尚未采集音频"
+        lastTraceUpdate = .distantPast
+        traceEngaged = false
         connectTask = Task { [weak self] in
             guard let self = self else { return }
             do {
@@ -137,7 +149,12 @@ import UIKit
                     self.sessions[channel] = session
                     session.onPCM = { [weak self] pcm in
                         guard let self = self, self.generation == epoch, self.active else { return }
+                        self.trace.noteReceived(channel,DispatchTime.now().uptimeNanoseconds)
                         self.audio.output.enqueue(pcm, channel: channel)
+                    }
+                    session.onFirstVoicedSent = { [weak self] time in
+                        guard let self = self, self.generation == epoch else { return }
+                        self.trace.noteSent(channel,time)
                     }
                     session.onInterrupted = { [weak self] in
                         guard let self = self, self.generation == epoch else { return }
@@ -153,12 +170,14 @@ import UIKit
                         guard let self = self, self.generation == epoch else { return }
                         self.connectionLost(reason, retry: retry)
                     }
-                    try await session.connect(key: key, lang: language, direct: self.direct)
+                    try await session.connect(key: key, lang: language, direct: self.direct, fastPhrases: self.fastPhrases)
                     guard self.generation == epoch, !Task.isCancelled else { session.stop(); return }
                 }
                 guard self.generation == epoch else { return }
                 try self.audio.start(microphone: !isMedia, requireStereo: !isMedia && !self.mono)
                 self.applyControls()
+                self.audio.output.resetTiming()
+                self.traceEngaged = true
                 if isMedia { try self.media.begin() }
                 self.route = self.audio.routeLabel; self.mediaHeadphones = isMedia && self.audio.externalOutput; self.active = true; self.busy = false; self.status = "真实音频传输中；等待译文"
                 self.tickTask = Task { [weak self] in guard let self = self else { return }; await self.pump(epoch: epoch, isMedia: isMedia) }
@@ -186,13 +205,17 @@ import UIKit
                 if isMedia { let t = media.player.currentTime().seconds; if t.isFinite { mediaPosition=t } }
                 var energy: Double = 0; var sampleCount = 0
                 for block in data {
+                    var frameEnergy: Double = 0; var frameCount = 0
                     block.withUnsafeBytes { bytes in
                         for i in stride(from: 0, to: bytes.count - bytes.count%2, by: 2) {
                             let value = Double(Int16(bitPattern: UInt16(bytes[i]) | (UInt16(bytes[i+1])<<8)))/32768
-                            energy += value * value; sampleCount += 1
+                            frameEnergy += value * value; frameCount += 1
                         }
                     }
-                    for s in sessions.values { s.send(block) }
+                    energy += frameEnergy; sampleCount += frameCount
+                    let voiced = frameCount > 0 && sqrt(frameEnergy / Double(frameCount)) >= 0.008
+                    if voiced { trace.noteInput(DispatchTime.now().uptimeNanoseconds) }
+                    for s in sessions.values { s.send(block, voiced: voiced) }
                 }
                 if sampleCount > 0 {
                     inputLevel = min(1,sqrt(energy/Double(sampleCount))*4)
@@ -202,13 +225,21 @@ import UIKit
                     for s in sessions.values { s.endInput() }
                     finishDeadline = Date().addingTimeInterval(6)
                 }
+                if Date().timeIntervalSince(lastTraceUpdate) >= 0.5 { refreshTrace() }
                 if let finish = finishDeadline, Date() >= finish { stop("播放结束"); return }
                 if Date().timeIntervalSince(lastSignal) > 115 && finishDeadline == nil {
                     stop("超过 115 秒未检测到有效音频，已停止；可手动重新开始"); return
                 }
             } catch { stop(safe(error)); return }
-            try? await Task.sleep(nanoseconds: 30_000_000)
+            try? await Task.sleep(nanoseconds: isMedia ? 30_000_000 : 10_000_000)
         }
+    }
+    private func refreshTrace() {
+        guard traceEngaged else { return }
+        let session = AVAudioSession.sharedInstance()
+        latencyText = trace.report(channels:traceChannels, output: audio.output.snapshot(),
+                                   ioMs:Int(session.ioBufferDuration*1000), routeMs:Int(session.outputLatency*1000))
+        lastTraceUpdate = Date()
     }
     private func connectionLost(_ reason: String, retry: Bool) {
         stop(reason)
@@ -228,6 +259,7 @@ import UIKit
     private func restart() { stop(); launch() }
     func pause() { guard active || busy else { return }; stop("已暂停"); paused = true }
     func stop(_ message: String = "已停止") {
+        refreshTrace(); traceEngaged=false
         generation = UUID()
         active = false; busy = false; paused = false; diagnostics = false
         connectTask?.cancel(); connectTask = nil; tickTask?.cancel(); tickTask=nil

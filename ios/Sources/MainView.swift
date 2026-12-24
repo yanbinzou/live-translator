@@ -143,6 +143,8 @@ import UniformTypeIdentifiers
                 }
                 if introDone || page == 1 {
                     Section(header: Text("2 · 默认场景与语言")) {
+                        Toggle("快速短语翻译（实验）", isOn:$model.fastPhrases).disabled(engaged)
+                        Text("优先较短的完整语义片段，不主动截断语音；关闭可与原始模式比较。").font(.caption)
                         Picker("模式", selection:$model.mode) { ForEach(Translator.Mode.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
                         Picker(model.mode == .media ? "译文语言" : "我的语言", selection:$model.left) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
                         if model.mode == .conversation {
@@ -153,6 +155,12 @@ import UniformTypeIdentifiers
                             Button("测试左右耳分离") { model.testChannels() }.disabled(engaged)
                             Text("两人各戴一只耳机，关闭系统单声道/空间音频。\n当前输出：\(model.route)").font(.caption)
                         } else { Text("iOS 仅翻译本应用导入的非 DRM 媒体，不能通用捕获其他 App 音频。").font(.caption) }
+                    }
+                }
+                if introDone {
+                    Section(header: Text("延迟诊断")) {
+                        Text(model.latencyText).font(.caption.monospacedDigit()).textSelection(.enabled)
+                        Text("仅统计本次会话首次有效输入与每个声道首包；不代表每句话的真实端到端延迟。").font(.caption)
                     }
                 }
                 if !introDone {
