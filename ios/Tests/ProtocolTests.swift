@@ -9,6 +9,25 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(framer.append(Data(repeating: 3,count: 3216)).map { $0.count }, [3200])
         XCTAssertEqual(framer.pending.count, 16)
     }
+    func testHomeLatencyBadgeMeasuresOnlyActualRenderAndQueue() {
+        let snapshot = StereoQueue.Snapshot(queued:[2400,12000],firstRender:[3_100_000_000,nil],dropped:[0,0])
+        var trace = FirstAudioTiming()
+        trace.noteInput(100_000_000)
+        let badges = trace.badges(channels:[0,1],output:snapshot,now:4_100_000_000,measuring:true)
+        XCTAssertEqual(badges[0].firstRenderMs,3000)
+        XCTAssertNil(badges[0].waitingMs)
+        XCTAssertEqual(badges[0].queuedMs,100)
+        XCTAssertNil(badges[1].firstRenderMs)
+        XCTAssertEqual(badges[1].waitingMs,4000)
+        XCTAssertEqual(badges[1].queuedMs,500)
+        let stopped = trace.badges(channels:[0,1],output:snapshot,now:6_100_000_000,measuring:false)
+        XCTAssertEqual(stopped[0].firstRenderMs,3000)
+        XCTAssertNil(stopped[0].queuedMs)
+        XCTAssertNil(stopped[1].waitingMs)
+        let empty = FirstAudioTiming().badges(channels:[0],output:StereoQueue.Snapshot(queued:[0,0],firstRender:[nil,nil],dropped:[0,0]),now:100,measuring:true)
+        XCTAssertNil(empty[0].firstRenderMs)
+        XCTAssertNil(empty[0].waitingMs)
+    }
     func testFastPhraseOptInAndTiming() {
         XCTAssertNil(Wire.setup(.english)["systemInstruction"])
         let tuned = Wire.setup(.english, fastPhrases: true)
