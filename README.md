@@ -1,22 +1,41 @@
-# Live Translator V1 (0.1.0 candidate)
-Android + iOS BYOK real-time speech translation. No developer backend, accounts or analytics. All audio goes directly to Google Gemini 4 Live Translate only after explicit local consent. No API key in repository or CI.
+# Live Translator · 实时语音翻译
 
-## Implemented source
-Native Kotlin (Android 10 / API 29+) and SwiftUI (iOS/iPadOS 15.6+) are used to avoid framework audio bridge latency and keep full control of capture, routing, permission lifecycle, and independent gain. Both implement the same documented Gemini Developer API protocol. No upstream proprietary source or BSL code incorporated.
+一款使用自己 Google AI Studio API Key 的 Android / iOS 实时语音翻译软件，无开发者服务器、无需注册第三方账号、无内置 API Key。
 
-- Mode A: shared mono mic PCM, language pair selection (Chinese/English/Japanese), target-language silence, two Live sessions, bounded PCM queue and stereo L/R output, swap, manual direction, route checks, diagnostic channel test, real transcripts, volume, pause/resume/stop. Physical separation and dual session service acceptance require actual device tests.
-- Mode B Android: OS-authorized playback capture, foreground service, media/game/unknown usage, own UID exclusion, independent translated audio gain, optional Audio Focus duck request, does not promise to change original external app volume nor bypass content restrictions.
-- Mode B Android local player: system document picker, non-DRM audio/video MediaPlayer, separate MediaCodec PCM decoder before original gain, independent translation gain, pause/seek, video SurfaceView. Device validation pending.
-- Mode B iOS: locally selected non-DRM media, original audio/video player, independent original/translation volume, PCM decode before gain, pause/seek, no general third-party capture promise.
-- Keychain/Keystore, ephemeral constrained token as preferred method; explicitly selected direct key mode for compatibility. No backend, no raw audio or transcript persistence by default.
-- Connection setup check is real but not translation verification. Quota/invalid key errors terminate; reconnection bounded.
+**当前测试版本 0.2.0（V2）** · [构建记录与安装包](https://github.com/yanbinzou/live-translator/actions/runs/51532009343)
 
-## Builds
-Android JDK17 / Gradle8.9 / SDK35: `cd android && gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug`.
-iOS Xcode/macOS / XcodeGen: `cd ios && xcodegen generate && xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build`.
-CI builds both on standard GitHub-hosted runners, with manual dispatch and finite artifact retention. An unsigned iOS IPA needs user-side signing; debug APK is installation-signed by build tools. Only real built packages are labeled as such.
+## 功能 / Features
 
-## Installation & first use
-Before audio test, confirm an AI Studio project with the intended billing/quota. Enter Key *in the app* only, save securely, select languages and headphones, explicitly confirm audio processing, and run a short single-direction test. Use physical earphones to verify L/R; disable system mono audio. Never send Key in chat/issues or screenshot. For iOS local media, import a local non-DRM file and confirm that source gain zero still produces translated audio. No claim of DRM capture or universal external source control. If API Key/permission/quota fails, read the app's sanitized status.
+- 双耳同传：两人分别戴同一副立体声耳机的一只，左右声道各自播放对应译文，支持交换与独立音量。
+- 专用 Gemini 4 Live Translate，78 种官方文档支持的语言；单向模式仅开一个会话，双向使用两个。
+- 首次使用引导、安全保存 Key、记住语种/模式/音量、播放器式开始/停止、原文译文字幕。
+- Android 外部 App 音频：经系统 MediaProjection 授权且来源允许时捕获；独立译音音量，外部原声由系统/来源 App 控制。
+- Android / iOS 本地媒体：播放非 DRM 音视频并独立调节原声及译音。iOS 不支持任意外部 App 音频捕获。
+- Android 10+，iOS / iPadOS 15.6+。实际耳机路由、网络和 API 配额影响体验。
 
-**Status:** source candidate, no real Gemini/audio or earphone acceptance yet. Build and offline tests do not establish hardware performance. See `docs/V1_ACCEPTANCE.md`, `docs/PHASE0_SPIKE_REPORT.md`, `docs/OPEN_SOURCE_AUDIT.md` and `docs/DEV_LOG.md`.
+## 如何使用
+
+1. 在 [Google AI Studio](https://aistudio.google.com/app/apikey) 获取自己的 Key；请核对项目是否免费以及用量限制。
+2. 首次打开，在应用内安全保存 Key，检查连接、确认音频隐私、选择语言和模式。
+3. 回到首页，开始翻译。双耳模式请关闭系统单声道、空间音频，先测试左右分离。
+4. 不要在 issue、聊天、截图、日志或源代码中粘贴 API Key。
+5. Android APK 为测试签名；不同签名可能无法覆盖安装。iOS IPA 未签名，须自行签名。
+
+## 源码与构建 / Source & build
+
+- [Android 原生 Kotlin](android/) · JDK 17 / Gradle 8.9 / Android SDK 35
+- [iOS 原生 SwiftUI](ios/) · macOS / Xcode / XcodeGen
+- [协议探针](probe/) · [测试](tests/) · [开发文档](docs/)
+- `cd android && gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug`
+- `cd ios && xcodegen generate && xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build`
+- GitHub Actions 使用公开仓库的标准免费 runner；不依赖开发者 Apple/Google 凭证。历史 V1/V2 ZIP 作为可复现快照保留，源码目录为可读开发入口。
+
+## 隐私及边界 / Privacy
+
+音频只在用户同意后直接上传 Google，API Key 使用本机 Keychain / Android Keystore 安全保存。默认不持久保存原始音频或字幕。Google 免费层数据可能用于改进产品，付费项目可能收费；请查看自己的 [配额](https://aistudio.google.com/rate-limit) 和 [官方模型文档](https://aistudio.google.com/docs/models/gemini-4-live-translate)。
+
+不破解 DRM，不承诺捕获所有外部 App，不伪造设备测试。V1 已收到用户实时翻译成功反馈；V2 的硬件双耳分离、长会话和媒体模式仍须实机验证。
+
+## License
+
+Original project source: MIT. See [LICENSE](LICENSE). Third-party dependencies retain their respective licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [docs/licenses](docs/licenses/). Google Gemini and platform SDKs are subject to their own terms.

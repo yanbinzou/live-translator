@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live Translator · Phase 0 真实接口验证</title>
+<style>body{font:16px system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 18px;background:#f3f5f8;color:#16283b}section{background:white;border-radius:16px;padding:22px;box-shadow:0 4px 20px #16283b12}h1{font-size:26px}input,select,button{font:inherit;padding:10px;border:1px solid #bbc6d2;border-radius:8px}input[type=password]{width:95%;margin:8px 0}button{background:#1364a5;color:white;cursor:pointer;margin:7px 6px 7px 0}button:disabled{opacity:.45}.row{display:flex;gap:12px;flex-wrap:wrap}.status{background:#edf3fa;padding:12px;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere}.warn{color:#8a4300}small{color:#47566a}a{color:#1265a7}</style>
+<h1>Live Translator · Phase 0</h1><p>本地真实麦克风 / Gemini 4 Live Translate WebSocket / 双声道验证工具。<b>不是已验收移动 App。</b></p>
+<section><p>在本文件中输入 <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio API Key</a>。不会保存 Key，不会经过开发者服务器。</p>
+<input type="password" id="key" autocomplete="off" spellcheck="false" placeholder="API Key（仅本次使用）">
+<div class="row"><label>左耳 <select id="left"><option value="zh-Hans">简体中文</option><option value="en">English</option><option value="ja">日本語</option><option value="zh-Hant">繁體中文</option></select></label><label>右耳 <select id="right"><option value="">不开启（单向）</option><option value="en">English</option><option value="ja">日本語</option><option value="zh-Hans">简体中文</option><option value="zh-Hant">繁體中文</option></select></label></div>
+<p><label><input id="direct" type="checkbox"> 仅在短期令牌失败、我明确愿意承担风险时，改用原始 API Key WebSocket URL（默认关闭）。</label></p>
+<p class="warn">音频直接发送 Google；免费层级数据可能用于改进产品；实际费用以你的项目为准。只录入获得同意的谈话。此诊断每次最多 20 秒，不自动续费、重连或开启计费。</p>
+<label><input id="consent" type="checkbox"> 我确认音频授权、隐私和项目费用风险。</label><br>
+<button id="start">开始真实测试（20 秒）</button><button id="stop" disabled>停止</button>
+<p id="status" class="status" role="status">尚未连接、尚未发送音频。</p>
+<div class="status" id="counts">音频字节统计：等待测试。</div>
+<p><small>单向只播左耳；双向需佩戴一副真立体声耳机；浏览器无可靠物理路由检测。请关闭系统单声道。若浏览器不允许本地文件访问麦克风或接口有 CORS 限制，使用附带的 Python 测试工具。此工具不代表手机硬件已经验证。</small></p></section>
+<script>
+"use strict";
+const $=x=>document.getElementById(x);
+const host="generativelanguage.googleapis.com", base="wss://"+host+"/ws/google.ai.generativelanguage.v1beta.GenerativeService.";
+const model="models/gemini-4-live-translate";
+let state=null;
+const config=lang=>({model,inputAudioTranscription:{},outputAudioTranscription:{},generationConfig:{responseModalities:["AUDIO"],translationConfig:{targetLanguageCode:lang,echoTargetLanguage:false}}});
+function status(msg){$("status").textContent=msg}
+function counts(st){
+ if(state!==st)return;
+ $("counts").textContent=st.sessions.map((s,i)=>(i===0?"左":"右")+" "+s.lang+"：上行 "+s.sent+" B / 下行 "+s.received+" B / 非静音采样 "+s.nonzero+" / 原文 "+s.inChars+" 字 / 译文 "+s.outChars+" 字").join("\n");
+}
+function to64(bytes){let s="";for(const b of bytes)s+=String.fromCharCode(b);return btoa(s)}
+function frame(samples){
+ let b=new Uint8Array(samples.length*2),v=new DataView(b.buffer);
+ for(let i=0;i<samples.length;i++)v.setInt16(i*2,Math.max(-32768,Math.min(32767,Math.round(samples[i]*32767))),true);
+ return b;
+}
+class Resampler {
+ constructor(rate){if(rate<16000)throw new Error("sample-rate");this.ratio=rate/16000;this.left=this.ratio;this.sum=0;this.out=[]}
+ feed(input, emit){
+  for(const sample of input){let remaining=1;
+   while(remaining>1e-9){const take=Math.min(remaining,this.left);this.sum+=sample*take;this.left-=take;remaining-=take;
+    if(this.left<1e-9){this.out.push(this.sum/this.ratio);this.sum=0;this.left=this.ratio;if(this.out.length===1600){emit(frame(this.out));this.out=[]}}
+   }
+  }
+ }
+}
+async function token(key,setup,signal){
+ const now=Date.now(), r=await fetch("https://"+host+"/v1beta/auth_tokens",{method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":key},
+ body:JSON.stringify({uses:1,expireTime:new Date(now+600000).toISOString(),newSessionExpireTime:new Date(now+60000).toISOString(),bidiGenerateContentSetup:setup}),redirect:"error",signal});
+ if(!r.ok)throw new Error("short-token-http-"+r.status);
+ const j=await r.json();if(!j.name)throw new Error("short-token-invalid");return j.name;
+}
+function play(st,s,bytes){
+ const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ if(bytes.length%2)throw new Error("odd-audio");
+ const buffer=st.ctx.createBuffer(1,bytes.length/2,24000), data=buffer.getChannelData(0);
+ for(let i=0;i<data.length;i++){const n=view.getInt16(i*2,true);data[i]=n/32768;if(n!==0)s.nonzero++}
+ // Bounded streaming playback queue; drop expired output rather than growing delay.
+ const now=st.ctx.currentTime, when=Math.max(now+.04,s.next);
+ if(when-now>2){s.dropped++;return}
+ const node=st.ctx.createBufferSource();node.buffer=buffer;node.connect(st.merger,0,s.ch);
+ st.nodes.add(node);node.onended=()=>{st.nodes.delete(node);node.disconnect()};
+ node.start(when);s.next=when+buffer.duration;
+}
+async function open(st,key,lang,ch,direct){
+ const setup=config(lang), credential=direct?key:await token(key,setup,st.abort.signal);
+ if(state!==st||st.stopping)throw new Error("stopped");
+ const endpoint=direct?"BidiGenerateContent?key=":"BidiGenerateContentConstrained?access_token=";
+ const ws=new WebSocket(base+endpoint+encodeURIComponent(credential));
+ const s={lang,ch,ws,sent:0,received:0,nonzero:0,inChars:0,outChars:0,next:0,dropped:0,ready:false};
+ st.sessions.push(s);
+ ws.binaryType="arraybuffer";
+ return await new Promise((resolve,reject)=>{
+  const timer=setTimeout(()=>reject(new Error("setup-timeout")),15000);
+  ws.onopen=()=>ws.send(JSON.stringify({setup}));
+  ws.onmessage=ev=>{
+   try {
+    const msg=JSON.parse(typeof ev.data==="string"?ev.data:new TextDecoder().decode(ev.data));
+    if(msg.error)throw new Error("server-code-"+(Number.isInteger(msg.error.code)?msg.error.code:"unknown"));
+    if(msg.goAway)throw new Error("go-away");
+    if(Object.hasOwn(msg,"setupComplete")){clearTimeout(timer);s.ready=true;resolve();return}
+    const c=msg.serverContent||{};
+    s.inChars+=(c.inputTranscription?.text||"").length;s.outChars+=(c.outputTranscription?.text||"").length;
+    for(const part of c.modelTurn?.parts||[]){
+     const d=part.inlineData;if(!d)continue;
+     if(!/^audio\/pcm(?:;\s*rate=24000)?$/i.test(d.mimeType||""))throw new Error("unexpected-pcm-format");
+     const bytes=Uint8Array.from(atob(d.data),c=>c.charCodeAt(0));s.received+=bytes.length;
+     if(bytes.length)play(st,s,bytes);
+    }
+    counts(st);
+   } catch(e){clearTimeout(timer);reject(new Error("invalid-message"));if(!st.stopping)finish(st,"收到无效服务器消息或结束通知，未通过。")}
+  };
+  ws.onerror=()=>{clearTimeout(timer);reject(new Error("ws-error"));if(st.active&&!st.stopping)finish(st,"WebSocket 错误。")};
+  ws.onclose=e=>{clearTimeout(timer);reject(new Error("ws-close-"+e.code));if(st.active&&!st.stopping&&!st.draining)finish(st,"连接关闭，代码 "+e.code)};
+ });
+}
+function finish(st,reason){
+ if(state!==st||st.stopping)return;
+ st.stopping=true;clearTimeout(st.timer);clearTimeout(st.drain);st.abort.abort();
+ st.stream?.getTracks().forEach(t=>t.stop());
+ if(st.processor){st.processor.onaudioprocess=null;st.processor.disconnect()}
+ for(const s of st.sessions)if(s.ws.readyState<2)s.ws.close();
+ for(const n of st.nodes){try{n.stop()}catch{}}
+ st.ctx?.close().catch(()=>{});
+ counts(st);
+ const gotAudio=st.sessions.some(s=>s.nonzero>0);
+ state=null;$("start").disabled=false;$("stop").disabled=true;
+ status(reason+(gotAudio?"\n收到非静音 PCM：还需实际听音确认翻译正确及左右耳分离。":"\n未收到非静音译文，不能判定真实翻译成功。"));
+}
+function endInput(st){
+ if(state!==st||st.stopping||st.draining)return;
+ st.draining=true;st.stream?.getTracks().forEach(t=>t.stop());st.processor.onaudioprocess=null;
+ for(const s of st.sessions)if(s.ws.readyState===1)s.ws.send(JSON.stringify({realtimeInput:{audioStreamEnd:true}}));
+ status("麦克风已关闭，等待剩余真实译文（最多8秒）。");
+ st.drain=setTimeout(()=>finish(st,"测试结束。"),8000);
+}
+$("start").onclick=async()=>{
+ if(state)return;
+ let key=$("key").value.trim(),left=$("left").value,right=$("right").value;
+ if(!key||!$("consent").checked||left===right){status("请输入 Key、确认授权，并选择不同的目标语言。");return}
+ $("key").value="";$("start").disabled=true;$("stop").disabled=false;
+ const st={sessions:[],nodes:new Set(),abort:new AbortController(),active:false,stopping:false,draining:false};
+ state=st;
+ try{
+  st.ctx=new AudioContext({latencyHint:"interactive"});
+  await st.ctx.resume();
+  st.merger=st.ctx.createChannelMerger(2);st.merger.connect(st.ctx.destination);
+  if(!navigator.mediaDevices?.getUserMedia)throw new Error("microphone-api");
+  status("申请麦克风权限...");
+  const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:false}});
+  if(state!==st||st.stopping){stream.getTracks().forEach(t=>t.stop());return}
+  st.stream=stream;
+  status("正在建立真实 Gemini 会话...");
+  const direct=$("direct").checked;
+  await Promise.all([open(st,key,left,0,direct),...(right?[open(st,key,right,1,direct)]:[])]);
+  key="";if(state!==st||st.stopping)return;
+  const source=st.ctx.createMediaStreamSource(st.stream);
+  const proc=st.ctx.createScriptProcessor(4096,1,1), dummy=st.ctx.createGain();dummy.gain.value=0;
+  source.connect(proc);proc.connect(dummy);dummy.connect(st.ctx.destination);st.processor=proc;
+  const resampler=new Resampler(st.ctx.sampleRate);
+  proc.onaudioprocess=e=>{
+   if(st.stopping||st.draining)return;
+   resampler.feed(e.inputBuffer.getChannelData(0),b=>{
+    if(st.sessions.some(s=>s.ws.readyState!==1||s.ws.bufferedAmount>128000)){finish(st,"网络拥塞或连接丢失，停止输入。");return}
+    const msg=JSON.stringify({realtimeInput:{audio:{mimeType:"audio/pcm;rate=16000",data:to64(b)}}});
+    for(const s of st.sessions){s.ws.send(msg);s.sent+=b.length}
+    counts(st);
+   });
+  };
+  st.active=true;status("已收到 setupComplete。现在说外语；正在采集并发送实际 16k PCM。最多20秒。");
+  st.timer=setTimeout(()=>endInput(st),20000);
+ }catch(e){
+  key="";
+  let msg="初始化失败（检查麦克风权限、网络和 API 配置）。";
+  if(/^short-token-http-\d+$/.test(e.message))msg="短期令牌签发失败：HTTP "+e.message.split("-").pop()+"。未自动退回长期 Key。";
+  if(/^ws-close-\d+$/.test(e.message))msg="WebSocket 关闭：代码 "+e.message.split("-").pop()+"。";
+  finish(st,msg);
+ }
+};
+$("stop").onclick=()=>{if(state)finish(state,"用户停止，麦克风和连接已关闭。")};
+window.addEventListener("pagehide",()=>{if(state)finish(state,"页面关闭。")});
+</script>

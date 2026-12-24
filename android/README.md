@@ -1,0 +1,6 @@
+# Live Translator Android candidate
+Native Kotlin Android application. Android API 29+; API 35 build target. Java 17, Gradle 8.9, Android Gradle plugin 8.7.3, platform android-35/build-tools 35.0.0. From this directory:
+```sh
+gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+```
+APK: app/build/outputs/apk/debug/app-debug.apk. This debug candidate uses local KeyStore encrypted BYOK storage; no key is bundled, no telemetry; the user must provide an authorized Key only on-device. Token mint/direct alternative uses official endpoints, no backend. The source implements network/audio rather than simulating output. The GUI's connection test is setup only; true audio acceptance requires speech and headphones. Android external App media uses MediaProjection and excludes own UID, no global original-volume control, only optional MAY_DUCK requests. Internal non-DRM local file mode uses the Android document picker, MediaPlayer with source gain and a SurfaceView for video, MediaExtractor/MediaCodec for separately decoded original PCM, independently mixed translated gain, and seek/pause resets. Protected/encrypted and unsupported formats are rejected. Decoder and real playback behavior remain unverified on hardware. Native device route, PCM, Android 14/15 FGS, GoAway/permissions and live API still require actual device tests. No release claims.

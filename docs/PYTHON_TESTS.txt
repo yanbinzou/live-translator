@@ -1,0 +1,10 @@
+test_chunk (test_probe.ProtocolTests.test_chunk) ... ok
+test_parse (test_probe.ProtocolTests.test_parse) ... ok
+test_rms (test_probe.ProtocolTests.test_rms) ... ok
+test_setup (test_probe.ProtocolTests.test_setup) ... ok
+test_stereo (test_probe.ProtocolTests.test_stereo) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.001s
+
+OK

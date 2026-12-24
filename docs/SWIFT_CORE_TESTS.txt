@@ -1,0 +1,44 @@
+[0/1] Planning build
+Building for debugging...
+[0/12] Write sources
+[1/12] Write swift-version-4C5C8002531D0DD0.txt
+[3/13] Emitting module LiveTranslatorTests
+[4/13] Compiling LiveTranslatorTests ProtocolTests.swift
+[5/14] <isolated-test-workspace>/swift-test-build/x86_64-unknown-linux-gnu/debug/LiveTranslatorCorePackageDiscoveredTests.derived/all-discovered-tests.swift
+[6/14] Write sources
+[7/14] Wrapping AST for LiveTranslatorTests for debugging
+[9/17] Compiling LiveTranslatorCorePackageDiscoveredTests LiveTranslatorTests.swift
+[10/17] Compiling LiveTranslatorCorePackageDiscoveredTests all-discovered-tests.swift
+[11/17] Emitting module LiveTranslatorCorePackageDiscoveredTests
+[12/18] <isolated-test-workspace>/swift-test-build/x86_64-unknown-linux-gnu/debug/LiveTranslatorCorePackageTests.derived/runner.swift
+[13/18] Write sources
+[14/18] Wrapping AST for LiveTranslatorCorePackageDiscoveredTests for debugging
+[16/20] Emitting module LiveTranslatorCorePackageTests
+[17/20] Compiling LiveTranslatorCorePackageTests runner.swift
+[18/21] Wrapping AST for LiveTranslatorCorePackageTests for debugging
+[19/21] Write Objects.LinkFileList
+[20/21] Linking LiveTranslatorCorePackageTests.xctest
+Build complete! (5.50s)
+Test Suite 'All tests' started at 2026-12-24 14:52:06.002
+Test Suite 'debug.xctest' started at 2026-12-24 14:52:06.013
+Test Suite 'ProtocolTests' started at 2026-12-24 14:52:06.013
+Test Case 'ProtocolTests.testFraming' started at 2026-12-24 14:52:06.013
+Test Case 'ProtocolTests.testFraming' passed (0.004 seconds)
+Test Case 'ProtocolTests.testIndependentChannelsAndSwap' started at 2026-12-24 14:52:06.017
+Test Case 'ProtocolTests.testIndependentChannelsAndSwap' passed (0.102 seconds)
+Test Case 'ProtocolTests.testMultiplePCMParts' started at 2026-12-24 14:52:06.119
+Test Case 'ProtocolTests.testMultiplePCMParts' passed (0.003 seconds)
+Test Case 'ProtocolTests.testRejectOddPCM' started at 2026-12-24 14:52:06.123
+Test Case 'ProtocolTests.testRejectOddPCM' passed (0.0 seconds)
+Test Case 'ProtocolTests.testSetup' started at 2026-12-24 14:52:06.123
+Test Case 'ProtocolTests.testSetup' passed (0.0 seconds)
+Test Suite 'ProtocolTests' passed at 2026-12-24 14:52:06.123
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.11 (0.11) seconds
+Test Suite 'debug.xctest' passed at 2026-12-24 14:52:06.123
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.11 (0.11) seconds
+Test Suite 'All tests' passed at 2026-12-24 14:52:06.123
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.11 (0.11) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.1.2 (d6b70f9ef9eb207)
+↳ Target Platform: x86_64-unknown-linux-gnu
+✔ Test run with 0 tests passed after 0.003 seconds.

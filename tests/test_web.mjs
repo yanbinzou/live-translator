@@ -1,0 +1,16 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+const html=fs.readFileSync(new URL('../probe/Live_Translator_Phase0.html',import.meta.url),'utf8');
+const script=html.split('<script>')[1].split('</script>')[0];
+const nodes=new Map();
+const ctx=vm.createContext({document:{getElementById(id){if(!nodes.has(id))nodes.set(id,{});return nodes.get(id)}},window:{addEventListener(){}},console});
+vm.runInContext(script,ctx);
+const test=expr=>JSON.parse(vm.runInContext('JSON.stringify('+expr+')',ctx));
+assert.deepEqual(test('config("zh-Hans").generationConfig.translationConfig'),{targetLanguageCode:"zh-Hans",echoTargetLanguage:false});
+assert.deepEqual(test('[48000,44100].map(rate=>{let n=0;let r=new Resampler(rate);r.feed(new Float32Array(rate),b=>{if(b.length!==3200)throw Error("size");n++});return n})'),[10,10]);
+assert.deepEqual(test('[...frame([0,1,-1])]'),[0,0,255,127,1,128]);
+assert.match(html,/type="password" id="key"/);
+assert.match(html,/<input id="direct" type="checkbox">/);
+assert.doesNotMatch(html,/localStorage|sessionStorage|indexedDB|navigator\.sendBeacon/);
+console.log("PASS 6 browser-script offline checks (no real browser, mic, or API exercised)");

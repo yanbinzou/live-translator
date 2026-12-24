@@ -1,0 +1,1 @@
+PASS 6 browser-script offline checks (no real browser, mic, or API exercised)

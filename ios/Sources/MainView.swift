@@ -1,0 +1,182 @@
+import SwiftUI
+import AVKit
+import UniformTypeIdentifiers
+
+@MainActor struct MainView: View {
+    @ObservedObject var model: Translator
+    @AppStorage("v2.consent") private var consent = false
+    @AppStorage("v2.introDone") private var introDone = false
+    @State private var settings = false
+    @State private var importer = false
+    @State private var dragging = false
+    @State private var seekValue = 0.0
+    @State private var started: Date?
+    private var engaged: Bool { model.active || model.busy || model.paused }
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(spacing: 18) {
+                    VStack(spacing: 8) {
+                        Text(model.mode == .conversation ? "双耳同传" : "媒体同传").font(.title.bold())
+                        Text(model.mode == .conversation ? "\(model.left.label)  ⇄  \(model.right.label)" : "自动识别 → \(model.left.label)")
+                            .font(.subheadline).foregroundColor(.secondary)
+                        Label(model.status, systemImage: engaged ? "waveform" : "circle")
+                            .font(.footnote).foregroundColor(model.active ? .green : .secondary)
+                            .multilineTextAlignment(.center).accessibilityIdentifier("status")
+                    }.frame(maxWidth: .infinity)
+                    if model.mode == .media { mediaCard }
+                    VStack(spacing: 12) {
+                        Image(systemName: model.mode == .conversation ? "headphones" : "waveform")
+                            .font(.system(size: 48, weight: .light)).foregroundColor(.blue)
+                        if let started = started, engaged {
+                            Text(started, style: .timer).font(.title2.monospacedDigit())
+                        } else { Text("00:00").font(.title2.monospacedDigit()).foregroundColor(.secondary) }
+                        ProgressView(value: model.inputLevel).accessibilityLabel("输入音量")
+                        Button {
+                            if engaged { model.stop() }
+                            else if !model.keySaved || !consent { settings = true }
+                            else if model.mode == .media && model.mediaName.isEmpty { importer = true }
+                            else { model.start() }
+                        } label: {
+                            Label(engaged ? "停止翻译" : "开始翻译", systemImage: engaged ? "stop.fill" : "play.fill")
+                                .font(.headline).frame(maxWidth: .infinity).padding(12)
+                        }.buttonStyle(.borderedProminent).tint(engaged ? .red : .blue)
+                        if engaged {
+                            Button(model.paused ? "继续" : "暂停") { if model.paused { model.resume() } else { model.pause() } }
+                                .disabled(model.busy)
+                        }
+                    }.playerCard()
+                    VStack(alignment: .leading, spacing: 10) {
+                        if model.mode == .conversation {
+                            HStack {
+                                Label(model.swapped ? "右耳 · 我的译文" : "左耳 · 我的译文", systemImage: "headphones")
+                                Spacer()
+                                Button { model.swapped.toggle() } label: { Label("交换", systemImage: "arrow.left.arrow.right") }
+                            }.font(.subheadline)
+                            GainRow(label: model.left.label, value: $model.leftGain)
+                            GainRow(label: model.right.label, value: $model.rightGain)
+                            Text("对方：\(model.swapped ? "左耳" : "右耳") · \(model.direction.rawValue)").font(.caption).foregroundColor(.secondary)
+                        } else {
+                            GainRow(label: "原声", value: $model.sourceGain)
+                            GainRow(label: "译文", value: $model.leftGain)
+                        }
+                    }.playerCard()
+                    transcript("原文", model.input, .primary)
+                    transcript(model.mode == .conversation ? "我的译文" : "译文", model.translatedLeft, .blue)
+                    if model.mode == .conversation { transcript("对方译文", model.translatedRight, .green) }
+                    Text("字幕仅保留在本次会话内 · 音频直接发往 Google").font(.caption).foregroundColor(.secondary)
+                }.padding(20).frame(maxWidth: 640).frame(maxWidth: .infinity)
+            }.background(Color(UIColor.systemGroupedBackground))
+            .navigationTitle("Live Translator").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .navigationBarTrailing) {
+                Button { settings = true } label: { Image(systemName: "gearshape").accessibilityLabel("设置") }
+            } }
+            .sheet(isPresented: $settings) { SettingsView(model: model, consent: $consent, introDone: $introDone) }
+            .onAppear { if !introDone || !model.keySaved || !consent { settings = true } }
+            .onChange(of: engaged) { running in if running { started = Date() } else { started = nil } }
+            .fileImporter(isPresented:$importer, allowedContentTypes:[.audio,.movie], allowsMultipleSelection:false) { result in
+                if case .success(let urls) = result, let url = urls.first { model.load(url) }
+            }
+        }.navigationViewStyle(.stack)
+    }
+    private var mediaCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button { importer = true } label: { Label(model.mediaName.isEmpty ? "选择本地音视频" : model.mediaName, systemImage: "folder") }.disabled(engaged)
+            if model.mediaDuration > 0 {
+                PlayerLayerView(player: model.media.player).frame(height: 180).background(Color.black).cornerRadius(10)
+                Slider(value: Binding(get: { dragging ? seekValue : min(model.mediaDuration,model.mediaPosition) }, set: { seekValue=$0 }), in: 0...max(0.1,model.mediaDuration), onEditingChanged: { editing in
+                    dragging=editing; if !editing { model.seek(seekValue) }
+                }).disabled(model.busy)
+                HStack { Text(time(model.mediaPosition)); Spacer(); Text(time(model.mediaDuration)) }.font(.caption.monospacedDigit())
+            }
+        }.playerCard()
+    }
+    private func time(_ value: Double) -> String { let n = Int(max(0,value));return String(format:"%02d:%02d",n/60,n%60) }
+    private func transcript(_ title: String, _ content: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.caption.bold()).foregroundColor(.secondary)
+            Text(content.isEmpty ? "等待语音…" : content).foregroundColor(content.isEmpty ? .secondary : color).textSelection(.enabled)
+        }.frame(maxWidth:.infinity, alignment:.leading).playerCard()
+    }
+}
+
+@MainActor struct SettingsView: View {
+    @ObservedObject var model: Translator
+    @Binding var consent: Bool
+    @Binding var introDone: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var key = ""
+    @State private var reveal = false
+    @State private var page = 0
+    private var engaged: Bool { model.active || model.busy || model.paused }
+    var body: some View {
+        NavigationView {
+            Form {
+                if !introDone {
+                    Section {
+                        Image(systemName: page == 0 ? "headphones" : "gearshape").font(.largeTitle).foregroundColor(.blue)
+                        Text(page == 0 ? "让不同语言自然对话" : "选择你的翻译语言").font(.title2.bold())
+                        Text("第 \(page+1) 步 / 2").foregroundColor(.secondary)
+                    }
+                }
+                if introDone || page == 0 {
+                    Section(header: Text("1 · 连接与隐私")) {
+                        Text("Gemini 4 Live Translate · 专用语音翻译").font(.subheadline)
+                        if reveal { TextField("Google AI Studio API Key", text: $key).autocapitalization(.none).disableAutocorrection(true) }
+                        else { SecureField("Google AI Studio API Key", text: $key).autocapitalization(.none).disableAutocorrection(true) }
+                        Toggle("显示正在输入的 Key", isOn: $reveal)
+                        Button("安全保存 Key") { model.saveKey(key); key = ""; reveal = false }.disabled(engaged || key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                        Text(model.keySaved ? "已保存在本机 Keychain" : "尚未配置").foregroundColor(.secondary)
+                        Link("获取 Google AI Studio API Key", destination: URL(string:"https://aistudio.google.com/app/apikey")!)
+                        Toggle("已告知谈话参与者并同意音频发往 Google", isOn: $consent)
+                            .onChange(of: consent) { allowed in if !allowed && engaged { model.stop("已撤回音频上传同意") } }
+                        Text("免费层数据可能用于改进服务；配额及费用由你自己的 Google 项目决定。").font(.caption)
+                        Button("测试连接") { model.connectionTest() }.disabled(!model.keySaved || engaged)
+                        Text(model.status).font(.caption)
+                        DisclosureGroup("高级连接设置") {
+                            Toggle("直接 Key 连接（兼容模式）", isOn: $model.direct).disabled(engaged)
+                            Text("默认使用短期凭证；兼容模式会在 Google WSS URL 使用 Key。").font(.caption)
+                            Button("删除 Key", role:.destructive) { model.removeKey();key="" }.disabled(engaged)
+                            Link("查看项目额度", destination: URL(string:"https://aistudio.google.com/rate-limit")!)
+                        }
+                    }
+                }
+                if introDone || page == 1 {
+                    Section(header: Text("2 · 默认场景与语言")) {
+                        Picker("模式", selection:$model.mode) { ForEach(Translator.Mode.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
+                        Picker(model.mode == .media ? "译文语言" : "我的语言", selection:$model.left) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
+                        if model.mode == .conversation {
+                            Picker("对方语言", selection:$model.right) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
+                            Picker("翻译方向", selection:$model.direction) { ForEach(Translator.Direction.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.disabled(engaged)
+                            Toggle("双耳同声（仅单方向）", isOn:$model.mono).disabled(engaged)
+                            Toggle("交换左右耳", isOn:$model.swapped)
+                            Button("测试左右耳分离") { model.testChannels() }.disabled(engaged)
+                            Text("两人各戴一只耳机，关闭系统单声道/空间音频。\n当前输出：\(model.route)").font(.caption)
+                        } else { Text("iOS 仅翻译本应用导入的非 DRM 媒体，不能通用捕获其他 App 音频。").font(.caption) }
+                    }
+                }
+                if !introDone {
+                    Section {
+                        if page == 0 { Button("下一步") { page=1 }.disabled(!model.keySaved || !consent || engaged) }
+                        else {
+                            Button("完成，开始使用") { introDone=true;dismiss() }
+                                .disabled(model.mode == .conversation && (model.left == model.right || (model.mono && model.direction == .both)))
+                            Button("上一步") { page=0 }
+                        }
+                    }
+                }
+            }.navigationTitle(introDone ? "设置" : "首次使用")
+            .toolbar { ToolbarItem(placement:.confirmationAction) { Button(introDone ? "完成" : "稍后") { key="";dismiss() } } }
+        }.navigationViewStyle(.stack)
+    }
+}
+struct GainRow: View {
+    let label: String
+    @Binding var value: Double
+    var body: some View {
+        HStack { Text(label).font(.subheadline).lineLimit(1); Slider(value:$value,in:0...1).accessibilityLabel(label); Text("\(Int(value*100))%").font(.caption.monospacedDigit()).frame(width:42,alignment:.trailing) }
+    }
+}
+private extension View {
+    func playerCard() -> some View { padding(16).frame(maxWidth:.infinity,alignment:.leading).background(Color(UIColor.secondarySystemGroupedBackground)).cornerRadius(18) }
+}

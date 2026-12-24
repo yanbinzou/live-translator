@@ -1,0 +1,41 @@
+name: LiveTranslator
+options:
+  deploymentTarget:
+    iOS: "15.6"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGNING_ALLOWED: NO
+targets:
+  LiveTranslator:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yanbinzou.livetranslator
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "麦克风音频将直接发送给 Google 进行实时翻译。"
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+  LiveTranslatorTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: LiveTranslator
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yanbinzou.livetranslator.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  LiveTranslator:
+    build:
+      targets:
+        LiveTranslator: all
+        LiveTranslatorTests: [test]
+    test:
+      targets: [LiveTranslatorTests]

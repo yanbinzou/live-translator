@@ -1,0 +1,129 @@
+import Foundation
+import AVFoundation
+import UIKit
+import Accelerate
+
+final class MicCapture {
+    private let converter: AVAudioConverter
+    private let target: AVAudioFormat
+    private let lock = NSLock()
+    private var framer = PCMFramer()
+    private var pending: [Data] = []
+    private var active = true
+    init?(input: AVAudioFormat) {
+        guard let dest = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
+              let conversion = AVAudioConverter(from: input, to: dest) else { return nil }
+        target = dest; converter = conversion
+    }
+    func feed(_ buffer: AVAudioPCMBuffer) {
+        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(ceil(Double(buffer.frameLength)*16000/buffer.format.sampleRate)+64)) else { return }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: out, error: &error) { _, state in
+            if supplied { state.pointee = .noDataNow; return nil }
+            supplied = true; state.pointee = .haveData; return buffer
+        }
+        guard error == nil, status != .error, let ptr = out.int16ChannelData?[0], out.frameLength > 0 else { return }
+        let data = Data(bytes: ptr, count: Int(out.frameLength)*2)
+        lock.lock(); defer { lock.unlock() }
+        guard active else { return }
+        for block in framer.append(data) {
+            if pending.count >= 10 { pending.removeFirst() }
+            pending.append(block)
+        }
+    }
+    func drain() -> [Data] {
+        lock.lock(); defer { lock.unlock() }
+        let blocks = pending; pending.removeAll(keepingCapacity: true); return blocks
+    }
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        active = false; pending.removeAll(); framer = PCMFramer()
+    }
+}
+
+@MainActor final class AudioIO {
+    let output = StereoQueue()
+    private var engine = AVAudioEngine()
+    private var source: AVAudioSourceNode?
+    private var mic: MicCapture?
+    var micActive: Bool { mic != nil }
+    var routeLabel: String {
+        let session = AVAudioSession.sharedInstance()
+        return session.currentRoute.outputs.map { $0.portName }.joined(separator: ", ") + " / \(session.outputNumberOfChannels)ch"
+    }
+    var externalOutput: Bool {
+        let routes = AVAudioSession.sharedInstance().currentRoute.outputs
+        return !routes.isEmpty && routes.allSatisfy { $0.portType == .bluetoothA2DP || $0.portType == .headphones || $0.portType == .usbAudio }
+    }
+    var stereoHeadphones: Bool {
+        AVAudioSession.sharedInstance().outputNumberOfChannels >= 2 && externalOutput && !UIAccessibility.isMonoAudioEnabled
+    }
+    var builtInMic: Bool { AVAudioSession.sharedInstance().currentRoute.inputs.contains { $0.portType == .builtInMic } }
+    func start(microphone: Bool, requireStereo: Bool) throws {
+        stop()
+        let session = AVAudioSession.sharedInstance()
+        if microphone {
+            try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])
+        } else {
+            try session.setCategory(.playback, mode: .default, options: [])
+        }
+        try session.setActive(true)
+        if microphone, let input = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            try session.setPreferredInput(input)
+        }
+        if requireStereo && session.maximumOutputNumberOfChannels >= 2 {
+            try? session.setPreferredOutputNumberOfChannels(2)
+        }
+        if requireStereo && !stereoHeadphones { stop(); throw LiveIssue.message("未检测到双声道耳机；请连接立体声耳机或选择双耳同声") }
+        if microphone && !builtInMic { stop(); throw LiveIssue.message("手机内置麦克风不可用，请断开耳机麦克风通话模式") }
+        let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 2)!
+        let ring = output
+        let node = AVAudioSourceNode(format: format) { _, _, frames, buffers in
+            let list = UnsafeMutableAudioBufferListPointer(buffers)
+            guard list.count == 2, let l = list[0].mData?.assumingMemoryBound(to: Float.self),
+                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) else {
+                for b in list { if let ptr = b.mData { memset(ptr,0,Int(b.mDataByteSize)) } }
+                return noErr
+            }
+            ring.render(left: l, right: r, frames: Int(frames))
+            return noErr
+        }
+        source = node
+        engine.attach(node); engine.connect(node, to: engine.mainMixerNode, format: format)
+        if microphone {
+            let input = engine.inputNode
+            let inputFormat = input.outputFormat(forBus: 0)
+            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0, let capture = MicCapture(input: inputFormat) else {
+                stop(); throw LiveIssue.message("麦克风 PCM 转换初始化失败")
+            }
+            mic = capture
+            input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in capture.feed(buffer) }
+        }
+        do { engine.prepare(); try engine.start() }
+        catch { stop(); throw LiveIssue.message("音频引擎启动失败") }
+        if requireStereo && !stereoHeadphones { stop(); throw LiveIssue.message("当前输出退化为非立体声") }
+        if microphone && !builtInMic { stop(); throw LiveIssue.message("内置麦克风路由切换失败") }
+    }
+    func drain() -> [Data] { mic?.drain() ?? [] }
+    func stop() {
+        if let capture = mic { capture.invalidate(); engine.inputNode.removeTap(onBus: 0); mic = nil }
+        engine.stop()
+        if let source = source { engine.detach(source); self.source = nil }
+        output.clear()
+        engine = AVAudioEngine()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    func diagnostic(channel: Int) {
+        // Explicit channel-identification test in the product specification.
+        let frames = 24000/2
+        var tone = Data(capacity: frames*2)
+        let frequency = channel == 0 ? 440.0 : 660.0
+        for i in 0..<frames {
+            let edge = min(1.0,Double(min(i,frames-1-i))/480.0)
+            let sample = Int16(4000*sin(2*Double.pi*frequency*Double(i)/24000)*edge).littleEndian
+            withUnsafeBytes(of: sample) { tone.append(contentsOf: $0) }
+        }
+        output.enqueue(tone, channel: channel)
+    }
+}
