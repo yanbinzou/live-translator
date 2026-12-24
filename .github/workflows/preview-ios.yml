@@ -1,11 +1,11 @@
-name: Capture iOS interface
+name: Build iOS and capture interface
 on:
   workflow_dispatch:
     inputs:
       revision:
         description: Exact source commit or branch to preview
         required: true
-        default: '5472225f8933239b018efd5031291912de829d0c'
+        default: main
 permissions:
   contents: read
 jobs:
@@ -72,7 +72,30 @@ jobs:
           PY
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen generate
-      - name: Boot simulator and capture actual UI
+      - name: Build actual unsigned iOS device IPA
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build-ios \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build | tee build-ios.log
+          APP="build-ios/Build/Products/Release-iphoneos/LiveTranslator.app"
+          test -d "$APP"
+          EXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          lipo "$APP/$EXE" -verify_arch arm64
+          python3 - "$APP/Info.plist" <<'PY'
+          import sys,plistlib
+          with open(sys.argv[1],'rb') as f: p=plistlib.load(f)
+          print(p['CFBundleShortVersionString'],p['CFBundleVersion'],p['MinimumOSVersion'],p['CFBundleIdentifier'])
+          assert p['CFBundleIdentifier']=='com.yanbinzou.livetranslator'
+          assert p['CFBundleSupportedPlatforms']==['iPhoneOS']
+          assert tuple(map(int,p['MinimumOSVersion'].split('.'))) <= (15,6)
+          PY
+          mkdir -p Payload ../preview-artifacts
+          cp -R "$APP" Payload/
+          zip -qry "../preview-artifacts/Live-Translator-current-iOS-unsigned.ipa" Payload
+          (cd ../preview-artifacts && shasum -a 256 *.ipa > SHA256SUMS.ios.txt)
+      - name: Boot simulator, run regressions and capture actual UI
         working-directory: ios
         run: |
           set -euo pipefail
@@ -84,7 +107,7 @@ jobs:
           xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -configuration Debug \
             -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath build-preview \
             -resultBundlePath preview-results.xcresult CODE_SIGNING_ALLOWED=NO \
-            -parallel-testing-enabled NO -only-testing:PreviewUITests test | tee preview-test.log
+            -parallel-testing-enabled NO -only-testing:LiveTranslatorTests -only-testing:PreviewUITests test | tee preview-test.log
       - name: Export actual screenshot attachments
         if: always()
         working-directory: ios
@@ -94,12 +117,13 @@ jobs:
             xcrun xcresulttool export attachments --path preview-results.xcresult --output-path ../preview-artifacts
           fi
           if test -f preview-test.log; then cp preview-test.log ../preview-artifacts/; fi
+          if test -f build-ios.log; then cp build-ios.log ../preview-artifacts/; fi
           git rev-parse HEAD > ../preview-artifacts/source-commit.txt
           find ../preview-artifacts -type f
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: iOS-actual-interface-screenshots
+          name: iOS-device-IPA-and-real-interface
           path: preview-artifacts/
           if-no-files-found: error
           retention-days: 7
