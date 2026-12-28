@@ -58,6 +58,8 @@ jobs:
           yes | "$manager" --licenses >/dev/null
           set -o pipefail
           "$manager" 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          test -x "$ANDROID_HOME/platform-tools/adb"
+          printf '%s\n' "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
       - name: Build APK and Android instrumentation APK; unit tests
         working-directory: android
         run: |
