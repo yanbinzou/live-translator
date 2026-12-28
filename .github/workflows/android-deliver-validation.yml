@@ -25,8 +25,21 @@ jobs:
           set -euo pipefail
           test "$(gh run view 52309701929 --json conclusion --jq .conclusion)" = success
           test "$(cat evidence/artifacts/workflow-source-revision.txt)" = 0f46542304fa8282eaaed1f5faa106f90d96bb31
-          git diff --exit-code d62115d -- android docs/android-speaker-test.md
+          git diff --exit-code d62115d -- android docs/android-speaker-test.md ':!android/test-fixtures/chinese_common_voice.wav'
+          # Recover the CC0 test audio that was excluded by the repository's generic WAV ignore rule.
+          git show 0f46542304fa8282eaaed1f5faa106f90d96bb31:Live-Translator-Android-Speaker-Candidate.zip > /tmp/verified-candidate.zip
+          echo '062a04a2304f4821aa7f17268b6f6f054b56fc87a05c594b36efa20d43b84bd4  /tmp/verified-candidate.zip' | sha256sum -c
+          mkdir -p android/test-fixtures
+          unzip -p /tmp/verified-candidate.zip android/test-fixtures/chinese_common_voice.wav > android/test-fixtures/chinese_common_voice.wav
+          echo '978e46a482b8b2f3a2eb1ad1d5ee61b9eb0e3668e2627ec1b49d809a12bf21da  android/test-fixtures/chinese_common_voice.wav' | sha256sum -c
           sha256sum -c evidence/artifacts/android-source-sha256.txt
+          git add -f android/test-fixtures/chinese_common_voice.wav
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git diff --cached --quiet; then
+            git commit -m 'Restore verified CC0 Mandarin regression fixture for reproducible builds'
+            git push origin HEAD:main
+          fi
           cd evidence/artifacts
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -47,6 +60,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          source=$(git rev-parse d62115d)
+          source=$(git rev-parse HEAD)
           cd evidence/artifacts
           gh release create android-0.3.1-test Live-Translator-Android-0.3.1-test.apk SHA256SUMS.txt device-tests.txt live-google.txt --repo yanbinzou/live-translator --target "$source" --prerelease --title 'Android 0.3.1 speaker test candidate' --notes '测试候选版，非正式稳定版。GitHub Actions #10 通过 Android API 35 模拟器真实 AudioRecord/AudioTrack 测试、35 秒连续播放回归、Gemini 4 Live 双向中英翻译与逐样本音频验收（英文合成语音及公开授权真人普通话录音，真实云端返回）。全部超过阈值的有效译音采样无丢失、队列排空、最后有效音频播放进度通过。尚未验证物理蓝牙耳机、声学回声、iOS 真机及实机麦克风整段对话。APK 为测试签名，Android 10+，无内置 API Key。证据：https://github.com/yanbinzou/live-translator/actions/runs/52309701929'
