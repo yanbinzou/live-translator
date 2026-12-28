@@ -24,7 +24,7 @@ jobs:
           set -eu
           archive=Live-Translator-Android-Speaker-Candidate.zip
           if test -f "$archive"; then
-            echo 'a42d16dc206c42871b2c20941d92ed833f262736fed9a19da1a4b0cc3ac542e0  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
+            echo '9e5dcf0d7630ebc766338846a1ad8ef824705c21fab57452e760af9b5ef2928d  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
             python3 - <<'PY'
           import zipfile
           from pathlib import Path
@@ -162,7 +162,7 @@ jobs:
         run: |
           set -eu
           test -f Live-Translator-Android-Speaker-Candidate.zip || exit 0
-          echo 'a42d16dc206c42871b2c20941d92ed833f262736fed9a19da1a4b0cc3ac542e0  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
+          echo '9e5dcf0d7630ebc766338846a1ad8ef824705c21fab57452e760af9b5ef2928d  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
           python3 - <<'PY'
           import zipfile
           from pathlib import Path
