@@ -24,12 +24,12 @@ jobs:
           set -eu
           archive=Live-Translator-Android-Speaker-Candidate.zip
           if test -f "$archive"; then
-            echo '9e5dcf0d7630ebc766338846a1ad8ef824705c21fab57452e760af9b5ef2928d  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
+            echo '4af0e7b58514389a8077c8690fc43b1a36d8e6cb79b2536959d0361c1d38255f  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
             python3 - <<'PY'
           import zipfile
           from pathlib import Path
           z=zipfile.ZipFile('Live-Translator-Android-Speaker-Candidate.zip')
-          assert len(z.namelist())==10
+          assert len(z.namelist())==11
           for n in z.namelist():
               p=Path(n)
               assert (n.startswith('android/') or n=='docs/android-speaker-test.md') and '..' not in p.parts and not p.is_absolute()
@@ -122,7 +122,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y espeak-ng ffmpeg
           espeak-ng -v en-us -w /tmp/english.wav 'Hello, where is the nearest train station? Thank you.'
-          espeak-ng -v cmn -w /tmp/chinese.wav '你好，请问最近的火车站在哪里？谢谢。'
+          echo '978e46a482b8b2f3a2eb1ad1d5ee61b9eb0e3668e2627ec1b49d809a12bf21da  android/test-fixtures/chinese_common_voice.wav' | sha256sum -c
+          cp android/test-fixtures/chinese_common_voice.wav /tmp/chinese.wav
           for lang in english chinese; do ffmpeg -v error -y -i /tmp/$lang.wav -ar 16000 -ac 1 -f s16le /tmp/$lang.pcm;done
           package=com.yanbinzou.livetranslator
           adb shell "run-as $package mkdir -p files"
@@ -162,12 +163,12 @@ jobs:
         run: |
           set -eu
           test -f Live-Translator-Android-Speaker-Candidate.zip || exit 0
-          echo '9e5dcf0d7630ebc766338846a1ad8ef824705c21fab57452e760af9b5ef2928d  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
+          echo '4af0e7b58514389a8077c8690fc43b1a36d8e6cb79b2536959d0361c1d38255f  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
           python3 - <<'PY'
           import zipfile
           from pathlib import Path
           z=zipfile.ZipFile('Live-Translator-Android-Speaker-Candidate.zip')
-          assert len(z.namelist())==10
+          assert len(z.namelist())==11
           for n in z.namelist():
               p=Path(n);assert (n.startswith('android/') or n=='docs/android-speaker-test.md') and '..' not in p.parts and not p.is_absolute()
               p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(z.read(n))
