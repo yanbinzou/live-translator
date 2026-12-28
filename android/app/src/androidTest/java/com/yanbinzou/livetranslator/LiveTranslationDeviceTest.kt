@@ -36,7 +36,9 @@ class LiveTranslationDeviceTest {
             val m=StereoMixer();m.publicMix=true
             val queue=if(target=="en")m.b else m.a
             val rendered=AtomicLong(0)
-            val firstAudibleFrame=AtomicLong(-1)
+            val lastAudibleFrame=AtomicLong(-1)
+            val lastPacket=AtomicLong(0)
+            val outputText=StringBuffer()
             val writtenFrames=AtomicLong(0)
             val renderFailure=AtomicReference<String?>(null)
             val playing=AtomicBoolean(true)
@@ -56,7 +58,7 @@ class LiveTranslationDeviceTest {
                         val nonSilent=out.any{abs(it.toInt())>32}
                         check(track.write(out,0,out.size,AudioTrack.WRITE_BLOCKING)==out.size)
                         val end=writtenFrames.addAndGet((out.size/2).toLong())
-                        if(nonSilent){firstAudibleFrame.compareAndSet(-1,end);rendered.incrementAndGet()}
+                        if(nonSilent){lastAudibleFrame.set(end);rendered.incrementAndGet()}
                     }
                 }catch(t:Throwable){renderFailure.set(t.javaClass.simpleName)}
             }.apply{start()}
@@ -66,11 +68,14 @@ class LiveTranslationDeviceTest {
                 override fun pcm(bytes:ByteArray){
                     returned.addAndGet(bytes.size.toLong())
                     queue.push(bytes)
+                    lastPacket.set(SystemClock.elapsedRealtime())
                     if((bytes.indices step 2).any{ i-> i+1<bytes.size && abs(((bytes[i].toInt() and 255) or (bytes[i+1].toInt() shl 8)).toShort().toInt())>32 }){
                         nonzero.incrementAndGet();audible.countDown()
                     }
                 }
-                override fun text(input:String?,output:String?,finished:Boolean){}
+                override fun text(input:String?,output:String?,finished:Boolean){
+                    if(!output.isNullOrBlank()){outputText.append(output);lastPacket.set(SystemClock.elapsedRealtime())}
+                }
                 override fun failed(message:String,retry:Boolean){failure.set(message);ready.countDown();audible.countDown()}
             })
             try {
@@ -86,18 +91,33 @@ class LiveTranslationDeviceTest {
                 socket.finishInput()
                 assertTrue("Gemini must return nonzero translated PCM",audible.await(35,TimeUnit.SECONDS))
                 assertNull(failure.get());assertTrue(returned.get()>0&&nonzero.get()>0)
-                val deadline=SystemClock.elapsedRealtime()+8000
-                while(rendered.get()==0L && renderFailure.get()==null && SystemClock.elapsedRealtime()<deadline)SystemClock.sleep(50)
+                // Require final queued audio to drain, not merely the first nonzero frame.
+                // Continuous translation might not emit turnComplete; use a quiet-window
+                // after end-of-input plus the actual decoded output transcript.
+                val deadline=SystemClock.elapsedRealtime()+25000
+                fun outputContainsStation():Boolean {
+                    val t=outputText.toString().lowercase()
+                    return if(target=="en") t.contains("station") else t.contains("车站")||t.contains("車站")
+                }
+                while(SystemClock.elapsedRealtime()<deadline && failure.get()==null && renderFailure.get()==null){
+                    if(outputContainsStation() && rendered.get()>=10 && queue.queued()==0 &&
+                        lastPacket.get()>0 && SystemClock.elapsedRealtime()-lastPacket.get()>=2500)break
+                    SystemClock.sleep(50)
+                }
+                assertNull("Cloud session failure",failure.get())
                 assertNull("Audio renderer failure",renderFailure.get())
-                assertTrue("Nonzero translation was rendered on target $target; received=${returned.get()}, dropped=${queue.dropped}",rendered.get()>0)
-                val marker=firstAudibleFrame.get()
+                assertTrue("Target transcript must include the translated station concept for $target: ${outputText.toString().take(300)}",outputContainsStation())
+                assertTrue("At least 200ms of non-silent translated blocks must render for $target: ${rendered.get()}",rendered.get()>=10)
+                assertTrue("Decoded translation PCM drained for $target: queued=${queue.queued()}, dropped=${queue.dropped}",queue.queued()==0 && queue.dropped==0L)
+                assertTrue("Translation audio stream must be quiet after the fixture",SystemClock.elapsedRealtime()-lastPacket.get()>=2500)
+                val marker=lastAudibleFrame.get()
                 val headDeadline=SystemClock.elapsedRealtime()+5000
                 while(track.playbackHeadPosition.toLong()<marker && SystemClock.elapsedRealtime()<headDeadline)SystemClock.sleep(50)
                 val after=track.playbackHeadPosition
                 assertEquals("Speaker route after translation",AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,track.routedDevice?.type)
                 assertTrue("Playback head must pass the actual audible block: before=$head, marker=$marker, after=$after",marker>0&&after.toLong()>=marker&&after>head)
                 InstrumentationRegistry.getInstrumentation().sendStatus(0,Bundle().apply {
-                    putString("stream","LIVE_TRANSLATION target=$target receivedBytes=${returned.get()} nonzeroChunks=${nonzero.get()} renderedBlocks=${rendered.get()} droppedSamples=${queue.dropped} playbackHead=$after audibleBlockEnd=$marker")
+                    putString("stream","LIVE_TRANSLATION target=$target receivedBytes=${returned.get()} nonzeroChunks=${nonzero.get()} renderedBlocks=${rendered.get()} droppedSamples=${queue.dropped} playbackHead=$after audibleBlockEnd=$marker transcript=${outputText.toString().take(300)}")
                 })
             }finally{
                 socket.stop();playing.set(false);player.join(3000)
