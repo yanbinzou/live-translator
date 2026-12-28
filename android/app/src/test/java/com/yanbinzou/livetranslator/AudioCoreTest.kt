@@ -14,6 +14,21 @@ class AudioCoreTest{
         m.swapped=true;m.a.push(bytes(1));m.b.push(bytes(2));assertArrayEquals(shortArrayOf(2,1),m.render(1))
         m.a.push(bytes(100));m.clear();assertArrayEquals(shortArrayOf(0,0),m.render(1))
     }
+    @Test fun speakerRendersBothDirectionsAndOwnSpeechAlone(){
+        val m=StereoMixer();m.publicMix=true
+        m.b.push(bytes(1234,-1234));assertArrayEquals(shortArrayOf(1234,1234,-1234,-1234),m.render(2))
+        m.a.push(bytes(20000));m.b.push(bytes(20000));assertArrayEquals(shortArrayOf(32767,32767),m.render(1))
+    }
+    @Test fun alternateOnlyConsumesSelectedChannel(){
+        val m=StereoMixer();m.selectedChannel=1
+        m.a.push(bytes(1000));m.b.push(bytes(2000))
+        assertArrayEquals(shortArrayOf(2000,2000),m.render(1));assertEquals(1,m.a.queued())
+        assertEquals(1,AlternateSpeaker.next(1,1,0,true))
+        assertEquals(0,AlternateSpeaker.next(1,1,0,false))
+        m.selectedChannel=0;assertArrayEquals(shortArrayOf(1000,1000),m.render(1))
+        assertEquals(1,AlternateSpeaker.next(0,0,1,false))
+        assertEquals(0,AlternateSpeaker.next(0,0,1,true))
+    }
     @Test fun ringDropsOldestSamples(){
         val ring=PcmRing(3);ring.push(bytes(1,2,3,4,5));assertArrayEquals(shortArrayOf(3,4,5,0),ring.pull(4));assertEquals(2L,ring.dropped)
     }

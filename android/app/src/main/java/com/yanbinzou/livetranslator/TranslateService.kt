@@ -63,6 +63,19 @@ class TranslateService: Service() {
     private var originalMode=AudioManager.MODE_NORMAL
     private var modeChanged=false
     private var media=false
+    private var speakerMode=0 // 0 stereo, 1 public both, 2 alternating
+    @Volatile private var selectedChannel=0
+    @Volatile private var routeDeadline=0L
+    @Volatile private var lastPublicPCM=0L
+    private fun speakerDevice()=audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull{it.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER}
+    private fun headphoneDevice()=audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull{isHeadphone(it)}
+    private fun wantedRoute():AudioDeviceInfo?=if(speakerMode==1||(speakerMode==2&&selectedChannel==1))speakerDevice()else headphoneDevice()
+    private fun routeOK(t:AudioTrack):Boolean {
+        if(media)return true
+        val actual=t.routedDevice?:return false
+        return if(speakerMode==1||(speakerMode==2&&selectedChannel==1))actual.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+               else validRoute(actual)
+    }
     private var local=false
     private var localUri:Uri?=null
     private var localPlayer:MediaPlayer?=null
@@ -104,6 +117,7 @@ class TranslateService: Service() {
         local=intent.getBooleanExtra("local",false)
         media=local||intent.getBooleanExtra("media",false)
         direct=intent.getBooleanExtra("direct",false)
+        speakerMode=intent.getIntExtra("speakerMode",0).coerceIn(0,2);selectedChannel=0;lastPublicPCM=0L
         languageA=intent.getStringExtra("langA")?:"zh-Hans";languageB=intent.getStringExtra("langB")?:"en"
         try{
             startForeground(1,notice(),if(local)ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else if(media)ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
@@ -121,12 +135,13 @@ class TranslateService: Service() {
                 projection!!.registerCallback(projectionCallback!!,handler)
             }else{
                 val stereoOutputs=audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter{isHeadphone(it)}
-                if(stereoOutputs.isEmpty()){stopAll("未发现可用耳机。双耳模式必须先连接立体声耳机");return}
+                if(speakerMode!=1&&stereoOutputs.isEmpty()){stopAll("未发现可用耳机，请连接耳机或选择双方扬声器");return}
+                if(speakerMode!=0&&speakerDevice()==null){stopAll("未发现手机扬声器");return}
                 originalMode=audioManager.mode
                 if(originalMode!=AudioManager.MODE_NORMAL){audioManager.mode=AudioManager.MODE_NORMAL;modeChanged=true}
             }
             sourceText="";transcriptA="";transcriptB="";captureWarning="";receivedBytes=0;inputPeak=0;droppedSamples=0
-            attempts=0;paused=false;direction=intent.getIntExtra("direction",0).coerceIn(0,2);running=true;live.set(true);mixer.single=media;mixer.clear()
+            attempts=0;paused=false;direction=if(speakerMode!=0)0 else intent.getIntExtra("direction",0).coerceIn(0,2);running=true;live.set(true);mixer.single=media;mixer.publicMix=speakerMode==1;mixer.selectedChannel=if(speakerMode==2)0 else null;mixer.clear()
             configurePlayer()
             if(local){localActive=true;prepareLocal()}else{configureRecorder();openSessions()}
             handler.postDelayed(watchdog,1000)
@@ -146,30 +161,42 @@ class TranslateService: Service() {
             (Build.VERSION.SDK_INT>=31&&type==AudioDeviceInfo.TYPE_BLE_HEADSET)
     }
     private fun configurePlayer(){
-        val attr=AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE).build()
-        val min=AudioTrack.getMinBufferSize(24000,AudioFormat.CHANNEL_OUT_STEREO,AudioFormat.ENCODING_PCM_16BIT)
-        require(min>0)
-        val t=AudioTrack.Builder().setAudioAttributes(attr)
-            .setAudioFormat(AudioFormat.Builder().setSampleRate(24000).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-            .setBufferSizeInBytes(maxOf(min,9600)).setTransferMode(AudioTrack.MODE_STREAM).build()
-        require(t.state==AudioTrack.STATE_INITIALIZED)
+        val t=SpeakerPlatform.createTrack()
         if(!media){
-            val preferred=audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull{isHeadphone(it)}
-            if(preferred!=null)t.setPreferredDevice(preferred)
+            val preferred=requireNotNull(wantedRoute())
+            if(!t.setPreferredDevice(preferred)){t.release();error("route preference rejected")}
+            routeDeadline=SystemClock.elapsedRealtime()+3000
         }
         audio=t;t.addOnRoutingChangedListener(routeListener,handler);t.play()
         renderThread=Thread({
             try{
                 var previousDirection=direction
+                var lastAudible=0L
                 while(live.get()&&audio===t){
                     if(paused){Thread.sleep(40);continue}
                     if(previousDirection!=direction){mixer.clear();previousDirection=direction}
                     mixer.swapped=swap;mixer.gainA=if(media||direction!=2)volumeA else 0f;mixer.gainB=if(direction!=1)volumeB else 0f
-                    // No audible translation until route is physically checked by the OS.
-                    val ok=media||validRoute(t.routedDevice)
+                    val now=SystemClock.elapsedRealtime()
+                    if(speakerMode==2&&routeOK(t)){
+                        val next=AlternateSpeaker.next(selectedChannel,mixer.a.queued(),mixer.b.queued(),now-lastAudible<=700)
+                        if(next!=selectedChannel){
+                            t.pause();t.flush()
+                            selectedChannel=next;mixer.selectedChannel=next
+                            routeDeadline=now+3000
+                            val preferred=requireNotNull(wantedRoute())
+                            require(t.setPreferredDevice(preferred))
+                            t.play()
+                        }
+                    }
+                    // Until Android reports the requested route, send only silence,
+                    // and keep both PCM queues intact.
+                    val ok=routeOK(t)
+                    if(!ok&&now>routeDeadline)throw IllegalStateException("route")
                     val out=if(ok)mixer.render(480)else ShortArray(960)
+                    if(out.any{abs(it.toInt())>32}){
+                        lastAudible=now
+                        if(speakerMode==1||(speakerMode==2&&selectedChannel==1))lastPublicPCM=now
+                    }
                     val n=t.write(out,0,out.size,AudioTrack.WRITE_BLOCKING)
                     if(n<0)throw IllegalStateException("track")
                     droppedSamples=mixer.a.dropped+mixer.b.dropped
@@ -182,7 +209,7 @@ class TranslateService: Service() {
     private fun updateRoute(){
         if(!media&&live.get()&&!paused){
             val t=audio?:return
-            if(!validRoute(t.routedDevice))stopAll("输出路由非立体声耳机，已停止以防公开播放；请重连耳机")
+            if(!routeOK(t)&&SystemClock.elapsedRealtime()>routeDeadline)stopAll("输出路由不符合当前模式，已停止以防误播；请检查耳机与扬声器")
         }
     }
     @Suppress("MissingPermission")
@@ -224,7 +251,12 @@ class TranslateService: Service() {
                 inputPeak=peak
                 if(peak>32)lastInput=SystemClock.elapsedRealtime()
                 val cur=currentSockets
-                if(live.get()&&!paused&&recorder===r&&cur.isNotEmpty()&&cur.all{it.isReady})cur.forEach{it.send(frame)}
+                val gated=speakerMode!=0&&SystemClock.elapsedRealtime()-lastPublicPCM<=700
+                if(gated)inputPeak=0
+                if(live.get()&&!paused&&recorder===r&&cur.isNotEmpty()&&cur.all{it.isReady}){
+                    val payload=if(gated)ByteArray(frame.size)else frame
+                    cur.forEach{it.send(payload)}
+                }
             }
             try{
                 while(live.get()&&!paused&&recorder===r){
@@ -362,7 +394,7 @@ class TranslateService: Service() {
                     try{localPositionMs=localPlayer?.currentPosition?:0}catch(_:Exception){}
                     captureWarning="内置媒体：原声和译文独立音量；译文可能滞后"
                 }else if(media)captureWarning=if(now-lastInput>8000)"无明显音频：来源可能静音或不允许捕获；不代表能够破解保护" else if(canDuck)"已请求 Ducking；来源 App 是否响应未知" else ""
-                else if(now-connectedAt>1500)updateRoute()
+                else if(now-connectedAt>1500){updateRoute();if(speakerMode!=0)captureWarning=if(now-lastPublicPCM<=700)"外放中，防回声暂时暂停收音" else if(speakerMode==2)"自动交替输出：${if(selectedChannel==0)"耳机" else "扬声器"}" else "双向外放；收音中"}
             }
             if(live.get())handler.postDelayed(this,1000)
         }

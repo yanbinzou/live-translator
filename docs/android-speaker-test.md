@@ -1,0 +1,4 @@
+# Android speaker candidate 0.3.0
+Android 0.2.0 required headphones for dialogs. This candidate adds both-speaker and alternating headphone/public output with manually selected peer language, two independent Gemini target sessions, per-route checks, and speaker echo gating (half duplex). It does not port iOS automatic peer detection yet. Existing media and stereo paths remain.
+ 
+Tests: unit tests for right-only PCM and selected-channel retention; instrumentation tests use Android AudioTrack/AudioRecord on an actual emulator, not synthetic proof of physical speaker or Bluetooth output. An optional real Google test takes an explicitly supplied free-tier key in a repository secret, streams generated speech in two languages to Gemini, and requires nonzero returned PCM played through production track/mixer. No secret in the APK, logs, or saved artifacts. An emulator cannot certify physically separate headphones or acoustic echo performance.

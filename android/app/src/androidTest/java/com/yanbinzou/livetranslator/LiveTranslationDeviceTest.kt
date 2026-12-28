@@ -1,0 +1,108 @@
+package com.yanbinzou.livetranslator
+
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.os.SystemClock
+import android.os.Bundle
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+
+/** Explicit opt-in real Gemini test. The credential and speech fixtures are
+ * provisioned only to this disposable emulator's app-private directory. */
+@RunWith(AndroidJUnit4::class)
+class LiveTranslationDeviceTest {
+    @Test fun actualGoogleBothDirectionsAndSpeakerPlayback(){
+        val ctx=InstrumentationRegistry.getInstrumentation().targetContext
+        val keyFile=File(ctx.filesDir,"live-test-key")
+        assertTrue("Live test requires a temporary free-tier credential",keyFile.isFile)
+        val key=keyFile.readText().trim()
+        require(key.isNotEmpty())
+        for((file,target) in listOf("english.pcm" to "zh-Hans","chinese.pcm" to "en")){
+            val input=File(ctx.filesDir,file).readBytes()
+            val ready=CountDownLatch(1);val audible=CountDownLatch(1)
+            val failure=AtomicReference<String?>(null)
+            val returned=AtomicLong(0);val nonzero=AtomicLong(0)
+            val m=StereoMixer();m.publicMix=true
+            val queue=if(target=="en")m.b else m.a
+            val rendered=AtomicLong(0)
+            val firstAudibleFrame=AtomicLong(-1)
+            val writtenFrames=AtomicLong(0)
+            val renderFailure=AtomicReference<String?>(null)
+            val playing=AtomicBoolean(true)
+            val track=SpeakerPlatform.createTrack()
+            val manager=ctx.getSystemService(AudioManager::class.java)
+            val speaker=manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .first{it.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER}
+            val readyRoute=CountDownLatch(1)
+            assertTrue("Speaker route preference accepted",track.setPreferredDevice(speaker))
+            track.play()
+            val player=Thread {
+                try {
+                    while(playing.get()) {
+                        val routeOK=track.routedDevice?.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        if(routeOK)readyRoute.countDown()
+                        val out=if(routeOK)m.render(480)else ShortArray(960)
+                        val nonSilent=out.any{abs(it.toInt())>32}
+                        check(track.write(out,0,out.size,AudioTrack.WRITE_BLOCKING)==out.size)
+                        val end=writtenFrames.addAndGet((out.size/2).toLong())
+                        if(nonSilent){firstAudibleFrame.compareAndSet(-1,end);rendered.incrementAndGet()}
+                    }
+                }catch(t:Throwable){renderFailure.set(t.javaClass.simpleName)}
+            }.apply{start()}
+
+            val socket=LiveSocket(key,target,true,object:LiveSocket.Listener{
+                override fun ready(){ready.countDown()}
+                override fun pcm(bytes:ByteArray){
+                    returned.addAndGet(bytes.size.toLong())
+                    queue.push(bytes)
+                    if((bytes.indices step 2).any{ i-> i+1<bytes.size && abs(((bytes[i].toInt() and 255) or (bytes[i+1].toInt() shl 8)).toShort().toInt())>32 }){
+                        nonzero.incrementAndGet();audible.countDown()
+                    }
+                }
+                override fun text(input:String?,output:String?,finished:Boolean){}
+                override fun failed(message:String,retry:Boolean){failure.set(message);ready.countDown();audible.countDown()}
+            })
+            try {
+                assertTrue("Android speaker route must become active",readyRoute.await(5,TimeUnit.SECONDS))
+                val head=track.playbackHeadPosition
+                socket.start()
+                assertTrue("Gemini setup deadline",ready.await(25,TimeUnit.SECONDS))
+                assertNull(failure.get());assertTrue(socket.isReady)
+                for(off in input.indices step 3200){
+                    val frame=ByteArray(3200);input.copyInto(frame,0,off,minOf(input.size,off+3200))
+                    assertTrue("Real PCM upload must succeed",socket.send(frame));SystemClock.sleep(100)
+                }
+                socket.finishInput()
+                assertTrue("Gemini must return nonzero translated PCM",audible.await(35,TimeUnit.SECONDS))
+                assertNull(failure.get());assertTrue(returned.get()>0&&nonzero.get()>0)
+                val deadline=SystemClock.elapsedRealtime()+8000
+                while(rendered.get()==0L && renderFailure.get()==null && SystemClock.elapsedRealtime()<deadline)SystemClock.sleep(50)
+                assertNull("Audio renderer failure",renderFailure.get())
+                assertTrue("Nonzero translation was rendered on target $target; received=${returned.get()}, dropped=${queue.dropped}",rendered.get()>0)
+                val marker=firstAudibleFrame.get()
+                val headDeadline=SystemClock.elapsedRealtime()+5000
+                while(track.playbackHeadPosition.toLong()<marker && SystemClock.elapsedRealtime()<headDeadline)SystemClock.sleep(50)
+                val after=track.playbackHeadPosition
+                assertEquals("Speaker route after translation",AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,track.routedDevice?.type)
+                assertTrue("Playback head must pass the actual audible block: before=$head, marker=$marker, after=$after",marker>0&&after.toLong()>=marker&&after>head)
+                InstrumentationRegistry.getInstrumentation().sendStatus(0,Bundle().apply {
+                    putString("stream","LIVE_TRANSLATION target=$target receivedBytes=${returned.get()} nonzeroChunks=${nonzero.get()} renderedBlocks=${rendered.get()} droppedSamples=${queue.dropped} playbackHead=$after audibleBlockEnd=$marker")
+                })
+            }finally{
+                socket.stop();playing.set(false);player.join(3000)
+                track.stop();track.release()
+            }
+        }
+    }
+}

@@ -21,6 +21,7 @@ class PcmRing(private val capacity: Int = 24000 * 2) {
         return out
     }
     @Synchronized fun clear() { read=0;count=0 }
+    @Synchronized fun queued():Int=count
 }
 class StereoMixer {
     val a=PcmRing(); val b=PcmRing()
@@ -28,18 +29,30 @@ class StereoMixer {
     @Volatile var gainA=1f
     @Volatile var gainB=1f
     @Volatile var single=false
+    @Volatile var publicMix=false
+    @Volatile var selectedChannel:Int?=null
     fun clear(){a.clear();b.clear()}
     fun render(n:Int):ShortArray {
-        val aa=a.pull(n); val bb=b.pull(n)
+        val selected=selectedChannel
+        val aa=if(selected==1)ShortArray(n)else a.pull(n)
+        val bb=if(selected==0)ShortArray(n)else b.pull(n)
         val out=ShortArray(n*2)
         repeat(n){i->
             val x=scale(aa[i],gainA); val y=scale(bb[i],gainB)
-            out[i*2]=if(single) x else if(swapped)y else x
-            out[i*2+1]=if(single)x else if(swapped)x else y
+            val mono=when { selected==0->x;selected==1->y;publicMix->(x.toInt()+y.toInt()).coerceIn(-32768,32767).toShort();else->x }
+            out[i*2]=if(single||publicMix||selected!=null)mono else if(swapped)y else x
+            out[i*2+1]=if(single||publicMix||selected!=null)mono else if(swapped)x else y
         }
         return out
     }
     private fun scale(x:Short,g:Float)=(x*g.coerceIn(0f,1f)).toInt().coerceIn(-32768,32767).toShort()
+}
+/** No private PCM is consumed during public playback or unverified route changes. */
+object AlternateSpeaker {
+    fun next(channel:Int,privateQueued:Int,publicQueued:Int,recentlyAudible:Boolean):Int {
+        if(recentlyAudible)return channel
+        return if(channel==0){if(privateQueued==0&&publicQueued>0)1 else 0}else if(publicQueued==0)0 else 1
+    }
 }
 object LiveProtocol {
     const val MODEL = "models/gemini-4-live-translate"

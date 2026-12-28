@@ -124,16 +124,16 @@ class MainActivity:Activity() {
         }
         languagesPanel=newCard(settingsPanel);column=languagesPanel
         section("02 · 默认场景与语言")
-        sourceMode=spinner(listOf("双耳面对面","外部 App 音频","本地音视频"))
-        sourceMode.setSelection(prefs.getInt("mode",0).coerceIn(0,2))
+        sourceMode=spinner(listOf("双耳面对面","外部 App 音频","本地音视频","双方扬声器","耳机 + 扬声器"))
+        sourceMode.setSelection(prefs.getInt("mode",0).coerceIn(0,4))
         text("我的语言 / 媒体译文语言")
         langA=spinner(Languages.labels);langA.setSelection(Languages.index(prefs.getString("langA","zh-Hans"),0))
-        text("对方语言（双耳模式）")
+        text("对方语言（对话模式）")
         langB=spinner(Languages.labels);langB.setSelection(Languages.index(prefs.getString("langB","en"),2))
         d=spinner(listOf("自动双向","仅播放我的译文","仅播放对方的译文"))
         d.setSelection(prefs.getInt("direction",0).coerceIn(0,2))
         button("测试左右耳分离"){stereoTest()}
-        text("两人各戴一只耳机，关闭系统单声道与空间音频。外部媒体只支持系统允许捕获的音频。")
+        text("双方扬声器：两路译文均外放。耳机 + 扬声器：译给我走耳机，译给对方走手机，自动交替；外放时暂停收音防回声。")
         button("上一步"){introPage=0;showSettings(true)}.apply{tag="introBack"}
         advancedPanel=newCard(settingsPanel);column=advancedPanel
         section("03 · 高级连接")
@@ -212,7 +212,7 @@ class MainActivity:Activity() {
     private fun validSettings():Boolean {
         if(!hasKey()){toast("请先保存 API Key");return false}
         if(!consent.isChecked){toast("请先确认音频处理同意");return false}
-        if(sourceMode.selectedItemPosition==0&&langA.selectedItemPosition==langB.selectedItemPosition){toast("请选择两种不同语言");return false}
+        if(sourceMode.selectedItemPosition !in 1..2&&langA.selectedItemPosition==langB.selectedItemPosition){toast("请选择两种不同语言");return false}
         return true
     }
     private fun saveSettings(){
@@ -237,15 +237,15 @@ class MainActivity:Activity() {
     }
     private fun updateHomeLabels(){
         val mode=sourceMode.selectedItemPosition
-        homeTitle.text=when(mode){1->"外部音频同传";2->"本地媒体同传";else->"双耳同传"}
+        homeTitle.text=when(mode){1->"外部音频同传";2->"本地媒体同传";3->"双方扬声器";4->"耳机 + 扬声器";else->"双耳同传"}
         val a=Languages.labels[langA.selectedItemPosition.coerceAtLeast(0)]
         val b=Languages.labels[langB.selectedItemPosition.coerceAtLeast(0)]
-        homeSubtitle.text=if(mode==0)"${if(TranslateService.swap)"右耳" else "左耳"} · $a   ⇄   $b · ${if(TranslateService.swap)"左耳" else "右耳"}" else "自动识别 → $a"
-        earCard.visibility=if(mode==0)View.VISIBLE else View.GONE
-        originalCard.visibility=if(mode!=0)View.VISIBLE else View.GONE
+        homeSubtitle.text=if(mode==0)"${if(TranslateService.swap)"右耳" else "左耳"} · $a   ⇄   $b · ${if(TranslateService.swap)"左耳" else "右耳"}" else if(mode>=3)"$a ⇄ $b" else "自动识别 → $a"
+        earCard.visibility=if(mode==0||mode>=3)View.VISIBLE else View.GONE
+        originalCard.visibility=if(mode in 1..2)View.VISIBLE else View.GONE
         localCard.visibility=if(mode==2)View.VISIBLE else View.GONE
         externalCard.visibility=if(mode==1)View.VISIBLE else View.GONE
-        (captionRight.parent as? View)?.visibility=if(mode==0)View.VISIBLE else View.GONE
+        (captionRight.parent as? View)?.visibility=if(mode==0||mode>=3)View.VISIBLE else View.GONE
     }
     private fun openUrl(url:String){try{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)))}catch(_:Exception){toast("无法打开浏览器")}}
     private fun keyStatus(){
@@ -323,7 +323,8 @@ class MainActivity:Activity() {
     private fun launch(media:Boolean,projectionData:Intent?,localUri:Uri?=null){
         probe?.stop();probe=null;probeEpoch++
         val i=Intent(this,TranslateService::class.java).setAction(TranslateService.START)
-            .putExtra("direction",d.selectedItemPosition)
+            .putExtra("direction",if(sourceMode.selectedItemPosition>=3)0 else d.selectedItemPosition)
+            .putExtra("speakerMode",if(sourceMode.selectedItemPosition>=3)sourceMode.selectedItemPosition-2 else 0)
             .putExtra("media",media).putExtra("local",localUri!=null).putExtra("direct",direct.isChecked)
             .putExtra("langA",langs[langA.selectedItemPosition]).putExtra("langB",langs[langB.selectedItemPosition])
         if(localUri!=null){i.data=localUri;i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)}
