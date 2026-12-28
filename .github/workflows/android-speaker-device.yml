@@ -6,9 +6,6 @@ on:
         description: Run real Gemini translation using an explicitly configured free-tier test secret
         type: boolean
         default: false
-  push:
-    branches: [main]
-    paths: ['.github/workflows/android-speaker-device.yml']
 permissions:
   contents: read
 concurrency:
@@ -78,13 +75,30 @@ jobs:
           set -eu
           test -e /dev/kvm
           sudo chmod 666 /dev/kvm
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-user"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          unset ANDROID_SDK_HOME
+          mkdir -p "$ANDROID_AVD_HOME"
           avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
           if ! test -x "$avdmanager"; then avdmanager="$(command -v avdmanager)";fi
-          echo no | "$avdmanager" create avd -n speaker-test -k 'system-images;android-35;google_apis;x86_64' --force
-          nohup "$ANDROID_HOME/emulator/emulator" -avd speaker-test -no-window -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none > artifacts/emulator.log 2>&1 &
-          timeout 300 adb wait-for-device
-          for i in $(seq 1 180); do if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break;fi;sleep 2;done
-          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          echo no | "$avdmanager" create avd -n speaker_test -k 'system-images;android-35;google_apis;x86_64' -p "$ANDROID_AVD_HOME/speaker_test.avd" --force
+          "$avdmanager" list avd
+          test -f "$ANDROID_AVD_HOME/speaker_test.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx speaker_test
+          adb start-server
+          trap 'tail -n 160 artifacts/emulator.log || true; adb devices -l || true' ERR
+          nohup "$ANDROID_HOME/emulator/emulator" -avd speaker_test -port 5554 -no-window -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none > artifacts/emulator.log 2>&1 &
+          emulator_pid=$!
+          export ANDROID_SERIAL=emulator-5554
+          printf '%s\n' "ANDROID_SERIAL=$ANDROID_SERIAL" >> "$GITHUB_ENV"
+          booted=false
+          for i in $(seq 1 180); do
+            kill -0 "$emulator_pid" || { echo 'Emulator process exited';tail -n 160 artifacts/emulator.log;exit 1; }
+            if [ "$(timeout 4 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then booted=true;break;fi
+            sleep 2
+          done
+          if [ "$booted" != true ]; then tail -n 160 artifacts/emulator.log;exit 1;fi
           adb shell input keyevent 82
       - name: Install app and device tests; actual AudioRecord and AudioTrack
         run: |
