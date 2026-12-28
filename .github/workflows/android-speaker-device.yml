@@ -1,0 +1,158 @@
+name: Android speaker device regression
+on:
+  workflow_dispatch:
+    inputs:
+      live_google:
+        description: Run real Gemini translation using an explicitly configured free-tier test secret
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['.github/workflows/android-speaker-device.yml']
+permissions:
+  contents: read
+concurrency:
+  group: android-speaker-device
+  cancel-in-progress: false
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact staged candidate
+        run: |
+          set -eu
+          archive=Live-Translator-Android-Speaker-Candidate.zip
+          if test -f "$archive"; then
+            echo 'cc16a6a984a9e40a0b9e8854483f7d10c06136dcb0b6a4a7aecf6b70f8216f83  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
+            python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          z=zipfile.ZipFile('Live-Translator-Android-Speaker-Candidate.zip')
+          assert len(z.namelist())==10
+          for n in z.namelist():
+              p=Path(n)
+              assert (n.startswith('android/') or n=='docs/android-speaker-test.md') and '..' not in p.parts and not p.is_absolute()
+              p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(z.read(n))
+          PY
+          fi
+          mkdir -p artifacts
+          git rev-parse HEAD > artifacts/workflow-source-revision.txt
+          find android -type f -print0 | sort -z | xargs -0 sha256sum > artifacts/android-source-sha256.txt
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Android SDK and emulator image
+        run: |
+          set -eu
+          manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if ! test -x "$manager"; then manager="$(command -v sdkmanager)"; fi
+          set +o pipefail
+          yes | "$manager" --licenses >/dev/null
+          set -o pipefail
+          "$manager" 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+      - name: Build APK and Android instrumentation APK; unit tests
+        working-directory: android
+        run: |
+          set -o pipefail
+          gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest | tee ../artifacts/gradle.log
+      - name: Verify and retain APK
+        run: |
+          set -eu
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" > artifacts/apk-badging.txt
+          cp "$apk" artifacts/Live-Translator-Android-0.3.0-test.apk
+          cd artifacts;sha256sum *.apk > SHA256SUMS.txt
+      - name: Boot real Android API 35 emulator
+        run: |
+          set -eu
+          test -e /dev/kvm
+          sudo chmod 666 /dev/kvm
+          avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          if ! test -x "$avdmanager"; then avdmanager="$(command -v avdmanager)";fi
+          echo no | "$avdmanager" create avd -n speaker-test -k 'system-images;android-35;google_apis;x86_64' --force
+          nohup "$ANDROID_HOME/emulator/emulator" -avd speaker-test -no-window -no-boot-anim -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none > artifacts/emulator.log 2>&1 &
+          timeout 300 adb wait-for-device
+          for i in $(seq 1 180); do if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break;fi;sleep 2;done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb shell input keyevent 82
+      - name: Install app and device tests; actual AudioRecord and AudioTrack
+        run: |
+          set -euo pipefail
+          adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+          adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          adb shell pm grant com.yanbinzou.livetranslator android.permission.RECORD_AUDIO
+          adb shell pm grant com.yanbinzou.livetranslator android.permission.POST_NOTIFICATIONS
+          adb shell am start -n com.yanbinzou.livetranslator/.MainActivity
+          adb shell am instrument -w -r -e class com.yanbinzou.livetranslator.SpeakerDeviceTest com.yanbinzou.livetranslator.test/androidx.test.runner.AndroidJUnitRunner | tee artifacts/device-tests.txt
+          grep -F 'OK (2 tests)' artifacts/device-tests.txt
+          adb exec-out screencap -p > artifacts/android-screen.png
+      - name: Real Gemini translation and PCM playback (explicit opt-in only)
+        if: inputs.live_google == true
+        env:
+          LIVE_TRANSLATE_TEST_KEY: ${{ secrets.LIVE_TRANSLATE_TEST_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$LIVE_TRANSLATE_TEST_KEY" || { echo 'No test credential configured. Live translation not run.';exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng ffmpeg
+          espeak-ng -v en-us -w /tmp/english.wav 'Hello, where is the nearest train station? Thank you.'
+          espeak-ng -v cmn -w /tmp/chinese.wav '你好，请问最近的火车站在哪里？谢谢。'
+          for lang in english chinese; do ffmpeg -v error -y -i /tmp/$lang.wav -ar 16000 -ac 1 -f s16le /tmp/$lang.pcm;done
+          package=com.yanbinzou.livetranslator
+          adb shell "run-as $package mkdir -p files"
+          trap 'adb shell "run-as com.yanbinzou.livetranslator rm -f files/live-test-key files/english.pcm files/chinese.pcm" || true' EXIT
+          printf '%s' "$LIVE_TRANSLATE_TEST_KEY" | adb shell -T "run-as $package sh -c 'cat > files/live-test-key'"
+          for lang in english chinese; do adb shell -T "run-as $package sh -c 'cat > files/$lang.pcm'" < /tmp/$lang.pcm;done
+          unset LIVE_TRANSLATE_TEST_KEY
+          adb shell am instrument -w -r -e class com.yanbinzou.livetranslator.LiveTranslationDeviceTest com.yanbinzou.livetranslator.test/androidx.test.runner.AndroidJUnitRunner | tee artifacts/live-google.txt
+          grep -F 'OK (1 test)' artifacts/live-google.txt
+      - name: State live-test scope when not opted in
+        if: inputs.live_google != true
+        run: echo 'No live Gemini test requested or secret used. Emulator PCM tests only.' > artifacts/live-google.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Android-speaker-validation
+          path: |
+            artifacts/
+            android/app/build/test-results/
+          if-no-files-found: warn
+          retention-days: 7
+  publish-source:
+    needs: android
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Publish validated readable candidate source
+        run: |
+          set -eu
+          test -f Live-Translator-Android-Speaker-Candidate.zip || exit 0
+          echo 'cc16a6a984a9e40a0b9e8854483f7d10c06136dcb0b6a4a7aecf6b70f8216f83  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          z=zipfile.ZipFile('Live-Translator-Android-Speaker-Candidate.zip')
+          assert len(z.namelist())==10
+          for n in z.namelist():
+              p=Path(n);assert (n.startswith('android/') or n=='docs/android-speaker-test.md') and '..' not in p.parts and not p.is_absolute()
+              p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(z.read(n))
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add android docs/android-speaker-test.md
+          git rm Live-Translator-Android-Speaker-Candidate.zip
+          git commit -m 'Android speaker dialogue candidate with emulator regressions'
+          git push origin HEAD:main
