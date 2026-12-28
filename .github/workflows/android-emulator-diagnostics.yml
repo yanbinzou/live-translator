@@ -1,0 +1,24 @@
+name: Inspect Android emulator startup evidence
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/android-emulator-diagnostics.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Android-speaker-validation
+          run-id: 52293436239
+          github-token: ${{ github.token }}
+          path: evidence
+      - name: Read first failed emulator log (no live API test ran)
+        run: |
+          set -eu
+          find evidence -type f -name emulator.log -print -exec tail -n 150 {} \;
