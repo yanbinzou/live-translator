@@ -24,7 +24,7 @@ jobs:
           set -eu
           archive=Live-Translator-Android-Speaker-Candidate.zip
           if test -f "$archive"; then
-            echo '010ca61cc190ee10fdcba2354bdd5e7935a4622422bf092d6fa64f82df4aed25  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
+            echo 'a42d16dc206c42871b2c20941d92ed833f262736fed9a19da1a4b0cc3ac542e0  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
             python3 - <<'PY'
           import zipfile
           from pathlib import Path
@@ -68,7 +68,7 @@ jobs:
           apk=android/app/build/outputs/apk/debug/app-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" > artifacts/apk-badging.txt
-          cp "$apk" artifacts/Live-Translator-Android-0.3.0-test.apk
+          cp "$apk" artifacts/Live-Translator-Android-0.3.1-test.apk
           cd artifacts;sha256sum *.apk > SHA256SUMS.txt
       - name: Boot real Android API 35 emulator
         run: |
@@ -100,6 +100,7 @@ jobs:
           done
           if [ "$booted" != true ]; then tail -n 160 artifacts/emulator.log;exit 1;fi
           adb shell input keyevent 82
+          adb shell svc power stayon true
       - name: Install app and device tests; actual AudioRecord and AudioTrack
         run: |
           set -euo pipefail
@@ -109,7 +110,7 @@ jobs:
           adb shell pm grant com.yanbinzou.livetranslator android.permission.POST_NOTIFICATIONS
           adb shell am start -n com.yanbinzou.livetranslator/.MainActivity
           adb shell am instrument -w -r -e class com.yanbinzou.livetranslator.SpeakerDeviceTest com.yanbinzou.livetranslator.test/androidx.test.runner.AndroidJUnitRunner | tee artifacts/device-tests.txt
-          grep -F 'OK (2 tests)' artifacts/device-tests.txt
+          grep -F 'OK (3 tests)' artifacts/device-tests.txt
           adb exec-out screencap -p > artifacts/android-screen.png
       - name: Real Gemini translation and PCM playback (explicit opt-in only)
         if: inputs.live_google == true
@@ -133,6 +134,8 @@ jobs:
           grep -F 'OK (1 test)' artifacts/live-google.txt
           grep -F 'LIVE_TRANSLATION target=zh-Hans' artifacts/live-google.txt
           grep -F 'LIVE_TRANSLATION target=en' artifacts/live-google.txt
+          grep -F 'LIVE_DRAIN target=zh-Hans' artifacts/live-google.txt
+          grep -F 'LIVE_DRAIN target=en' artifacts/live-google.txt
       - name: State live-test scope when not opted in
         if: inputs.live_google != true
         run: echo 'No live Gemini test requested or secret used. Emulator PCM tests only.' > artifacts/live-google.txt
@@ -159,7 +162,7 @@ jobs:
         run: |
           set -eu
           test -f Live-Translator-Android-Speaker-Candidate.zip || exit 0
-          echo '010ca61cc190ee10fdcba2354bdd5e7935a4622422bf092d6fa64f82df4aed25  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
+          echo 'a42d16dc206c42871b2c20941d92ed833f262736fed9a19da1a4b0cc3ac542e0  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
           python3 - <<'PY'
           import zipfile
           from pathlib import Path
