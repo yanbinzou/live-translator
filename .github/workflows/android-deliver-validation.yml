@@ -15,7 +15,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Android-speaker-validation
-          run-id: 52296958981
+          run-id: 52309701929
           github-token: ${{ github.token }}
           path: evidence
       - name: Verify immutable run, source, APK and real translation receipts
@@ -23,26 +23,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(gh run view 52296958981 --json conclusion --jq .conclusion)" = success
-          test "$(cat evidence/artifacts/workflow-source-revision.txt)" = 11b95ec7db98c619d844e1c632e53f0598f92941
-          git diff --exit-code a546746 -- android docs/android-speaker-test.md
+          test "$(gh run view 52309701929 --json conclusion --jq .conclusion)" = success
+          test "$(cat evidence/artifacts/workflow-source-revision.txt)" = 0f46542304fa8282eaaed1f5faa106f90d96bb31
+          git diff --exit-code d62115d -- android docs/android-speaker-test.md
           sha256sum -c evidence/artifacts/android-source-sha256.txt
           cd evidence/artifacts
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
           grep -E '^package:|^sdkVersion:' apk-badging.txt
+          grep -F "versionName='0.3.1-android-test'" apk-badging.txt
+          grep -F "versionCode='4'" apk-badging.txt
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           test -x "$signer"
-          "$signer" verify --verbose Live-Translator-Android-0.3.0-test.apk
-          grep -F 'OK (2 tests)' device-tests.txt
+          "$signer" verify --verbose Live-Translator-Android-0.3.1-test.apk
+          grep -F 'OK (3 tests)' device-tests.txt
           grep -F 'OK (1 test)' live-google.txt
           grep -F 'LIVE_TRANSLATION target=zh-Hans' live-google.txt
           grep -F 'LIVE_TRANSLATION target=en' live-google.txt
+          grep -F 'LIVE_DRAIN target=zh-Hans' live-google.txt
+          grep -F 'LIVE_DRAIN target=en' live-google.txt
       - name: Publish test-only release with checksums and validation logs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          source=$(git rev-parse a546746)
+          source=$(git rev-parse d62115d)
           cd evidence/artifacts
-          gh release create android-0.3.0-test Live-Translator-Android-0.3.0-test.apk SHA256SUMS.txt device-tests.txt live-google.txt --repo yanbinzou/live-translator --target "$source" --prerelease --title 'Android 0.3.0 speaker test candidate' --notes '测试候选版，非正式稳定版。GitHub Actions #5 已通过 Android API 35 模拟器真实录音/播放 API 回归、Gemini 4 Live 双向翻译音频播放（合成语音输入、真实云端返回、系统播放进度验证）。未完成物理蓝牙耳机、声学回声、iOS 真机及完整麦克风对话验收。APK 为测试签名，Android 10+。无内置 API Key。证据：https://github.com/yanbinzou/live-translator/actions/runs/52296958981'
+          gh release create android-0.3.1-test Live-Translator-Android-0.3.1-test.apk SHA256SUMS.txt device-tests.txt live-google.txt --repo yanbinzou/live-translator --target "$source" --prerelease --title 'Android 0.3.1 speaker test candidate' --notes '测试候选版，非正式稳定版。GitHub Actions #10 通过 Android API 35 模拟器真实 AudioRecord/AudioTrack 测试、35 秒连续播放回归、Gemini 4 Live 双向中英翻译与逐样本音频验收（英文合成语音及公开授权真人普通话录音，真实云端返回）。全部超过阈值的有效译音采样无丢失、队列排空、最后有效音频播放进度通过。尚未验证物理蓝牙耳机、声学回声、iOS 真机及实机麦克风整段对话。APK 为测试签名，Android 10+，无内置 API Key。证据：https://github.com/yanbinzou/live-translator/actions/runs/52309701929'
