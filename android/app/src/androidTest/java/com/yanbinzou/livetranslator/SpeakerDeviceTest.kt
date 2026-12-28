@@ -28,7 +28,7 @@ class SpeakerDeviceTest {
             val silence=ShortArray(960)
             repeat(75) {
                 if(track.routedDevice?.type!=AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
-                    assertTrue(track.write(silence,0,silence.size,AudioTrack.WRITE_BLOCKING)>0)
+                    assertTrue(SpeakerPlatform.writeBlock(track,silence))
             }
             assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,track.routedDevice?.type)
             val m=StereoMixer();m.publicMix=true
@@ -41,11 +41,39 @@ class SpeakerDeviceTest {
                     val out=m.render(480)
                     assertTrue(out.any{it!=0.toShort()})
                     assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,track.routedDevice?.type)
-                    assertEquals(out.size,track.write(out,0,out.size,AudioTrack.WRITE_BLOCKING))
+                    assertTrue(SpeakerPlatform.writeBlock(track,out,allowedRoute={track.routedDevice?.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER}))
                 }
                 assertTrue("AudioTrack playback head must advance",track.playbackHeadPosition>head)
             }
         } finally { track.stop();track.release() }
+    }
+    @Test fun sustainedSpeakerOutputDrainsBursts() {
+        val manager=inst.targetContext.getSystemService(AudioManager::class.java)
+        val speaker=manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .first{it.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER}
+        val track=SpeakerPlatform.createTrack()
+        val m=StereoMixer();m.publicMix=true
+        val tone=ByteBuffer.allocate(12000*2).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(12000){tone.putShort((sin(2*Math.PI*440*it/24000)*2000).toInt().toShort())}
+        try {
+            assertTrue(track.setPreferredDevice(speaker));track.play()
+            val start=SystemClock.elapsedRealtime()
+            var written=0L;var lastAudible=0L;var burst=0
+            while(SystemClock.elapsedRealtime()-start<35000){
+                val elapsed=SystemClock.elapsedRealtime()-start
+                if(burst<6 && elapsed>=1000+burst*5000){
+                    (if(burst%2==0)m.a else m.b).push(tone.array());burst++
+                }
+                val ok=track.routedDevice?.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                val out=if(ok)m.render(480)else ShortArray(960)
+                assertTrue(SpeakerPlatform.writeBlock(track,out,allowedRoute={track.routedDevice?.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER}))
+                written+=480
+                if(out.any{it!=0.toShort()})lastAudible=written
+            }
+            assertEquals(6,burst);assertEquals(0,m.a.queued());assertEquals(0,m.b.queued())
+            assertTrue("Playback head passed last audible burst: head=${track.playbackHeadPosition}, marker=$lastAudible",lastAudible>0&&track.playbackHeadPosition.toLong()>=lastAudible)
+            assertEquals(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,track.routedDevice?.type)
+        }finally{track.stop();track.release()}
     }
     @Test fun realAndroidMicrophoneFrames() {
         val activity=inst.startActivitySync(Intent(inst.targetContext,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

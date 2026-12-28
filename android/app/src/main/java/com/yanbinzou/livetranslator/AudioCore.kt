@@ -5,22 +5,48 @@ class PcmRing(private val capacity: Int = 24000 * 2) {
     private val data = ShortArray(capacity)
     private var read = 0
     private var count = 0
-    var dropped: Long = 0; private set
+    @Volatile var dropped: Long = 0; private set
+    @Volatile var suppressedSilence: Long = 0; private set
+    private var silentRun = 0
+    private fun sample(bytes:ByteArray,i:Int):Short =
+        ((bytes[i].toInt() and 255) or (bytes[i+1].toInt() shl 8)).toShort()
+    private fun enqueue(v:Short){
+        if(count==capacity){read=(read+1)%capacity;count--;dropped++}
+        data[(read+count)%capacity]=v;count++
+    }
     @Synchronized fun push(bytes: ByteArray) {
         require(bytes.size % 2 == 0)
-        var i = 0
-        while (i < bytes.size) {
-            if (count == capacity) { read = (read+1)%capacity; count--; dropped++ }
-            data[(read+count)%capacity] = ((bytes[i].toInt() and 255) or (bytes[i+1].toInt() shl 8)).toShort()
-            count++; i+=2
+        var i=0
+        while(i<bytes.size){enqueue(sample(bytes,i));i+=2}
+    }
+    /** Live Translate can stream silence indefinitely. The output loop already
+     * renders zeros when empty. Preserve every block containing audible PCM and
+     * up to 200ms of a trailing quiet run, but do not queue indefinite silence.
+     * Returns the count of audible source samples for exact regression accounting. */
+    @Synchronized fun pushTranslation(bytes:ByteArray):Long {
+        require(bytes.size%2==0)
+        var audibleSamples=0L
+        for(start in bytes.indices step 960){
+            val end=minOf(bytes.size,start+960)
+            var n=0
+            for(i in start until end step 2)if(kotlin.math.abs(sample(bytes,i).toInt())>32)n++
+            val frames=(end-start)/2
+            if(n>0){silentRun=0;audibleSamples+=n}
+            else {
+                val allowed=count>0&&silentRun+frames<=4800
+                silentRun=minOf(4800,silentRun+frames)
+                if(!allowed){suppressedSilence+=frames;continue}
+            }
+            for(i in start until end step 2)enqueue(sample(bytes,i))
         }
+        return audibleSamples
     }
     @Synchronized fun pull(n: Int): ShortArray {
         val out=ShortArray(n)
         repeat(minOf(n,count)) { i -> out[i]=data[read]; read=(read+1)%capacity; count-- }
         return out
     }
-    @Synchronized fun clear() { read=0;count=0 }
+    @Synchronized fun clear() { read=0;count=0;silentRun=0 }
     @Synchronized fun queued():Int=count
 }
 class StereoMixer {

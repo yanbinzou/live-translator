@@ -32,6 +32,27 @@ class AudioCoreTest{
     @Test fun ringDropsOldestSamples(){
         val ring=PcmRing(3);ring.push(bytes(1,2,3,4,5));assertArrayEquals(shortArrayOf(3,4,5,0),ring.pull(4));assertEquals(2L,ring.dropped)
     }
+    @Test fun translationSilenceCannotKeepSpeakerQueueAliveOrDiscardAudibleSamples(){
+        val ring=PcmRing()
+        val voice=bytes(*IntArray(480){if(it%2==0)800 else -800})
+        val quiet=ByteArray(24000*2*4)
+        assertEquals(0L,ring.pushTranslation(quiet))
+        assertEquals(0,ring.queued())
+        assertEquals(480L,ring.pushTranslation(voice))
+        assertEquals(0L,ring.pushTranslation(quiet))
+        assertEquals(5280,ring.queued())
+        assertArrayEquals(ShortArray(480){if(it%2==0)800.toShort() else (-800).toShort()},ring.pull(480))
+        assertTrue(ring.pull(4800).all{it==0.toShort()})
+        assertEquals(0,ring.queued())
+        assertEquals(0L,ring.dropped)
+        assertTrue(ring.suppressedSilence>0)
+        // A new utterance after prolonged silence is immediately queued intact.
+        assertEquals(480L,ring.pushTranslation(voice))
+        assertEquals(480,ring.queued())
+        ring.clear()
+        assertEquals(0L,ring.pushTranslation(ByteArray(960)))
+        assertEquals(0,ring.queued())
+    }
     @Test fun irregularCaptureFramingAndRateConversion(){
         val frames=mutableListOf<ByteArray>()
         val framer=InputFramer(16000){frames.add(it)}

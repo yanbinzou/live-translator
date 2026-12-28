@@ -52,7 +52,7 @@ class TranslateService: Service() {
     private var connectedAt=0L
     private var sockets=listOf<LiveSocket>()
     @Volatile private var currentSockets=listOf<LiveSocket>()
-    private var audio:AudioTrack?=null
+    @Volatile private var audio:AudioTrack?=null
     private var recorder:AudioRecord?=null
     private var projection:MediaProjection?=null
     private var projectionCallback:MediaProjection.Callback?=null
@@ -197,8 +197,7 @@ class TranslateService: Service() {
                         lastAudible=now
                         if(speakerMode==1||(speakerMode==2&&selectedChannel==1))lastPublicPCM=now
                     }
-                    val n=t.write(out,0,out.size,AudioTrack.WRITE_BLOCKING)
-                    if(n<0)throw IllegalStateException("track")
+                    if(!SpeakerPlatform.writeBlock(t,out,{live.get()&&audio===t&&!paused},{routeOK(t)}))continue
                     droppedSamples=mixer.a.dropped+mixer.b.dropped
                 }
             }catch(_:Exception){if(live.get()&&audio===t)handler.post{stopAll("译文音频播放失败")}}
@@ -359,7 +358,8 @@ class TranslateService: Service() {
             override fun ready(){handler.post{if(gen==generation&&live.get()&&!paused&&sockets.all{it.isReady}){status="已连接；正在等待真实语音/译文音频";consecutiveReadySince=SystemClock.elapsedRealtime();if(local)playLocal()}}}
             override fun pcm(bytes:ByteArray){if(gen!=generation||!live.get()||paused)return
                 if(!media&&direction!=0&&direction!=i+1)return
-                if(i==0)mixer.a.push(bytes)else mixer.b.push(bytes)
+                val queue=if(i==0)mixer.a else mixer.b
+                if(speakerMode!=0)queue.pushTranslation(bytes)else queue.push(bytes)
                 receivedBytes+=bytes.size
             }
             override fun text(input:String?,output:String?,finished:Boolean){
