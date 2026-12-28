@@ -24,7 +24,7 @@ jobs:
           set -eu
           archive=Live-Translator-Android-Speaker-Candidate.zip
           if test -f "$archive"; then
-            echo 'cc16a6a984a9e40a0b9e8854483f7d10c06136dcb0b6a4a7aecf6b70f8216f83  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
+            echo '010ca61cc190ee10fdcba2354bdd5e7935a4622422bf092d6fa64f82df4aed25  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
             python3 - <<'PY'
           import zipfile
           from pathlib import Path
@@ -131,6 +131,8 @@ jobs:
           unset LIVE_TRANSLATE_TEST_KEY
           adb shell am instrument -w -r -e class com.yanbinzou.livetranslator.LiveTranslationDeviceTest com.yanbinzou.livetranslator.test/androidx.test.runner.AndroidJUnitRunner | tee artifacts/live-google.txt
           grep -F 'OK (1 test)' artifacts/live-google.txt
+          grep -F 'LIVE_TRANSLATION target=zh-Hans' artifacts/live-google.txt
+          grep -F 'LIVE_TRANSLATION target=en' artifacts/live-google.txt
       - name: State live-test scope when not opted in
         if: inputs.live_google != true
         run: echo 'No live Gemini test requested or secret used. Emulator PCM tests only.' > artifacts/live-google.txt
@@ -144,6 +146,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   publish-source:
+    if: inputs.live_google == true
     needs: android
     runs-on: ubuntu-24.04
     permissions:
@@ -156,7 +159,7 @@ jobs:
         run: |
           set -eu
           test -f Live-Translator-Android-Speaker-Candidate.zip || exit 0
-          echo 'cc16a6a984a9e40a0b9e8854483f7d10c06136dcb0b6a4a7aecf6b70f8216f83  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
+          echo '010ca61cc190ee10fdcba2354bdd5e7935a4622422bf092d6fa64f82df4aed25  Live-Translator-Android-Speaker-Candidate.zip' | sha256sum -c
           python3 - <<'PY'
           import zipfile
           from pathlib import Path
