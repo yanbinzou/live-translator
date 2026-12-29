@@ -20,6 +20,7 @@ final class StereoQueue {
     private var firstRender: [UInt64?] = [nil, nil]
     private var dropped = [0,0]
     private var received = [0,0], audible = [0,0], interruptions = [0,0]
+    private var quietRun = [0,0], suppressedQuiet = [0,0]
     private var lastAudible: UInt64?
     private var lastAudibleByChannel: [UInt64?] = [nil,nil]
     struct Snapshot {
@@ -29,7 +30,7 @@ final class StereoQueue {
     }
     func resetTiming() {
         lock.lock(); defer { lock.unlock() }
-        firstRender = [nil,nil]; dropped = [0,0]; received = [0,0]; audible = [0,0]; interruptions = [0,0]; lastAudible=nil; lastAudibleByChannel=[nil,nil]
+        firstRender = [nil,nil]; dropped = [0,0]; quietRun=[0,0]; suppressedQuiet=[0,0]; received = [0,0]; audible = [0,0]; interruptions = [0,0]; lastAudible=nil; lastAudibleByChannel=[nil,nil]
     }
     func snapshot() -> Snapshot {
         lock.lock(); defer { lock.unlock() }
@@ -38,7 +39,7 @@ final class StereoQueue {
     func metrics() -> String {
         lock.lock(); defer { lock.unlock() }
         return (0..<2).map { i in
-            "\(i == 0 ? "我的译文" : "对方译文")：返回 PCM \(received[i]*1000/24000) ms · 非静音渲染 \(audible[i]*1000/24000) ms · 服务端中断 \(interruptions[i]) 次"
+            "\(i == 0 ? "我的译文" : "对方译文")：返回 PCM \(received[i]*1000/24000) ms · 非静音渲染 \(audible[i]*1000/24000) ms · 抑制空白 \(suppressedQuiet[i]*1000/24000) ms · 服务端中断 \(interruptions[i]) 次"
         }.joined(separator:"\n")
     }
     func recentlyAudible(now:UInt64=DispatchTime.now().uptimeNanoseconds, tailMs:UInt64=450,channel:Int?=nil) -> Bool {
@@ -56,24 +57,40 @@ final class StereoQueue {
         lock.lock(); defer { lock.unlock() }
         gains = [l,r]; swapped = swap; enabled = [left,right]; self.mono = mono
     }
-    func enqueue(_ data: Data, channel: Int) {
+    func enqueue(_ data: Data, channel: Int, suppressQuiet:Bool=false) {
         guard channel == 0 || channel == 1 else { return }
         lock.lock(); defer { lock.unlock() }
         received[channel] += data.count / 2
         guard enabled[channel] else { return }
         let n = samples[channel].count
-        data.withUnsafeBytes { bytes in
-            for i in stride(from: 0, to: bytes.count - bytes.count % 2, by: 2) {
-                let s = Int16(bitPattern: UInt16(bytes[i]) | (UInt16(bytes[i+1]) << 8))
-                if count[channel] == n { head[channel] = (head[channel]+1)%n; count[channel]-=1; dropped[channel]+=1 }
-                samples[channel][(head[channel]+count[channel])%n] = Float(s)/32768
-                count[channel]+=1
+        data.withUnsafeBytes { (bytes:UnsafeRawBufferPointer) in
+            let end=bytes.count-bytes.count%2
+            func sample(_ i:Int) -> Int16 {
+                Int16(bitPattern:UInt16(bytes[i]) | (UInt16(bytes[i+1])<<8))
+            }
+            for start in stride(from:0,to:end,by:960) {
+                let stop=min(end,start+960)
+                let frames=(stop-start)/2
+                if suppressQuiet {
+                    let voiced=stride(from:start,to:stop,by:2).contains { abs(Int(sample($0)))>32 }
+                    if voiced { quietRun[channel]=0 }
+                    else {
+                        let keep=count[channel]>0 && quietRun[channel]+frames<=4800
+                        quietRun[channel]=min(4800,quietRun[channel]+frames)
+                        if !keep { suppressedQuiet[channel]+=frames;continue }
+                    }
+                }
+                for i in stride(from:start,to:stop,by:2) {
+                    if count[channel] == n { head[channel] = (head[channel]+1)%n; count[channel]-=1; dropped[channel]+=1 }
+                    samples[channel][(head[channel]+count[channel])%n] = Float(sample(i))/32768
+                    count[channel]+=1
+                }
             }
         }
     }
     func clear(channel: Int? = nil) {
         lock.lock(); defer { lock.unlock() }
-        for i in 0..<2 where channel == nil || channel == i { head[i]=0; count[i]=0 }; if channel == nil { lastAudible=nil;lastAudibleByChannel=[nil,nil] }
+        for i in 0..<2 where channel == nil || channel == i { head[i]=0; count[i]=0; quietRun[i]=0 }; if channel == nil { lastAudible=nil;lastAudibleByChannel=[nil,nil] }
     }
     // Consume each channel once, with either a stereo or a true mono output.
     // A mono hardware route must never fall through to a silenced stereo callback.

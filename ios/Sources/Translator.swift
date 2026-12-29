@@ -23,11 +23,17 @@ import UIKit
     @Published private(set) var peerConnecting = false
     private var detector=PeerLanguageDetector()
     private var peerTask: Task<Void,Never>?
-    var peerLabel: String { autoPeer ? (detectedPeer?.label ?? "自动识别") : right.label }
+    var peerLabel: String { autoPeer ? (detectedPeer?.label ?? "\(fallbackPeer.label)（识别中）") : right.label }
+    var fallbackPeer: Language { Self.provisionalPeer(own:left,preferred:right) }
+    static func provisionalPeer(own:Language,preferred:Language) -> Language {
+        // Always have a distinct, visible target even when the user speaks first.
+        if !preferred.sameSpokenLanguage(as:own) { return preferred }
+        return own.sameSpokenLanguage(as:.english) ? .chinese : .english
+    }
     var peerHint: String? {
         guard mode.dialog,autoPeer,active,!finishing else { return nil }
         if peerConnecting { return "已识别：\(peerLabel) · 正在连接反向翻译，请稍候" }
-        if detectedPeer == nil { return "请对方先说一句完整的话，自动识别语言" }
+        if detectedPeer == nil { return "可先说话，暂译为\(fallbackPeer.label)；听到对方后自动确认语言" }
         return "本次对话语言已锁定；识别错误可停止后手动更改"
     }
 
@@ -108,6 +114,7 @@ import UIKit
     let audio = AudioIO()
     let media = MediaInput()
     private var sessions: [Int: LiveSession] = [:]
+    private var sessionTargets: [Int: Language] = [:]
     private var connectTask: Task<Void,Never>?
     private var tickTask: Task<Void,Never>?
     private var rotation: Task<Void,Never>?
@@ -276,18 +283,26 @@ import UIKit
         let requested=channels(for:mode,direction:direction)
         guard mode.dialog,automatic else { return requested.map { ($0,$0 == 0 ? own : manualPeer) } }
         if let peer=detected,!peer.sameSpokenLanguage(as:own) { return requested.map { ($0,$0 == 0 ? own : peer) } }
-        // The incoming stream translates immediately to the user's language.
-        // A right-only conversation still needs an initial silent detector.
-        return [(0,own)]
+        // Start both requested directions, using the visible fallback until
+        // detection confirms the peer. Right-only still needs an input detector.
+        let provisional=provisionalPeer(own:own,preferred:manualPeer)
+        return [(0,own)] + (requested.contains(1) ? [(1,provisional)] : [])
     }
     private func observePeer(code:String?,text:String,epoch:UUID) {
         guard generation == epoch,active,!finishing,mode.dialog,autoPeer,detectedPeer == nil else { return }
         guard let detected=detector.observe(code:code,text:text,own:left) else { return }
         detectedPeer=detected
-        guard Self.channels(for:mode,direction:direction).contains(1),sessions[1] == nil,let key=KeyStore.get() else { return }
+        guard Self.channels(for:mode,direction:direction).contains(1) else { return }
+        // A detected match needs no reconnect. A different language requires a
+        // new Gemini setup: do not let old-target PCM leak into the new session.
+        if sessionTargets[1]?.sameSpokenLanguage(as:detected) == true { status="双向翻译就绪";return }
+        guard let key=KeyStore.get() else { stop("API Key 不可用，请重新设置");return }
         peerConnecting=true
+        sessions.removeValue(forKey:1)?.stop()
+        audio.output.clear(channel:1)
+        translatedRight=CaptionTrack()
         let session=makeSession(channel:1,primary:false,epoch:epoch)
-        sessions[1]=session
+        sessions[1]=session;sessionTargets[1]=detected
         if !traceChannels.contains(1) { traceChannels.append(1) }
         peerTask=Task { [weak self] in
             guard let self=self else { return }
@@ -304,41 +319,44 @@ import UIKit
     }
     private func makeSession(channel:Int,primary:Bool,epoch:UUID) -> LiveSession {
         let session=LiveSession()
-        session.onPCM = { [weak self] pcm in
-            guard let self=self,self.generation == epoch,self.active else { return }
+        session.onPCM = { [weak self, weak session] pcm in
+            guard let self=self,let session=session,self.sessions[channel] === session,self.generation == epoch,self.active else { return }
             guard Self.channels(for:self.mode,direction:self.direction).contains(channel) else { return }
             self.trace.noteReceived(channel,DispatchTime.now().uptimeNanoseconds)
-            self.audio.output.enqueue(pcm,channel:channel)
+            self.audio.output.enqueue(pcm,channel:channel,suppressQuiet:self.mode == .speaker)
             if !self.finishing && !self.status.contains("正在播放译文") { self.status="正在播放译文" }
         }
-        session.onFirstVoicedSent = { [weak self] time in
-            guard let self=self,self.generation == epoch else { return }
+        session.onFirstVoicedSent = { [weak self, weak session] time in
+            guard let self=self,let session=session,self.sessions[channel] === session,self.generation == epoch else { return }
             self.trace.noteSent(channel,time)
         }
-        session.onInterrupted = { [weak self] in
-            guard let self=self,self.generation == epoch else { return }
+        session.onInterrupted = { [weak self, weak session] in
+            guard let self=self,let session=session,self.sessions[channel] === session,self.generation == epoch else { return }
             self.audio.output.noteInterruption(channel)
         }
-        session.onTranscript = { [weak self] a,b in
-            guard let self=self,self.generation == epoch else { return }
+        session.onTranscript = { [weak self, weak session] a,b in
+            guard let self=self,let session=session,self.sessions[channel] === session,self.generation == epoch else { return }
             if primary { self.input.append(a) }
             if channel == 0 { self.translatedLeft.append(b) } else { self.translatedRight.append(b) }
         }
         if channel == 0 {
-            session.onInputLanguage = { [weak self] code,text in self?.observePeer(code:code,text:text,epoch:epoch) }
+            session.onInputLanguage = { [weak self, weak session] code,text in
+                guard let self=self,let session=session,self.sessions[channel] === session else { return }
+                self.observePeer(code:code,text:text,epoch:epoch)
+            }
         }
-        session.onTurnBoundary = { [weak self] in
-            guard let self=self,self.generation == epoch else { return }
+        session.onTurnBoundary = { [weak self, weak session] in
+            guard let self=self,let session=session,self.sessions[channel] === session,self.generation == epoch else { return }
             if primary { self.input.flush() }
             if channel == 0 { self.translatedLeft.flush() } else { self.translatedRight.flush() }
         }
-        session.onGoAway = { [weak self] in
-            guard let self=self,self.generation == epoch,!self.finishing else { return }
+        session.onGoAway = { [weak self, weak session] in
+            guard let self=self,let session=session,self.sessions[channel] === session,self.generation == epoch,!self.finishing else { return }
             if self.active { self.beginFinish("服务端要求轮换",restart:self.mode != .external) }
             else { self.connectionLost("服务端要求轮换",retry:true) }
         }
-        session.onClosed = { [weak self] reason,retry in
-            guard let self=self,self.generation == epoch else { return }
+        session.onClosed = { [weak self, weak session] reason,retry in
+            guard let self=self,let session=session,self.sessions[channel] === session,self.generation == epoch else { return }
             if self.finishing { self.finishFailure=reason;if !retry { self.finishRestart=false };return }
             self.connectionLost(reason,retry:retry)
         }
@@ -381,7 +399,7 @@ import UIKit
                 // Both sessions establish before microphone/media input starts.
                 for (channel, language) in config {
                     let session = self.makeSession(channel:channel,primary:config.first?.0 == channel,epoch:epoch)
-                    self.sessions[channel] = session
+                    self.sessions[channel] = session;self.sessionTargets[channel]=language
                     try await session.connect(key: key, lang: language, direct: self.direct, fastPhrases: false)
                     guard self.generation == epoch, !Task.isCancelled else { session.stop(); return }
                 }
@@ -455,7 +473,8 @@ import UIKit
         var lastMicFrame = Date()
         var micRestarted = false
         var receivedVoice = false
-        var lastNonzeroMic=Date()
+        var observedMicGraph=audio.captureGeneration
+        var digitalSilence=DigitalSilenceWatchdog()
         while !Task.isCancelled, generation == epoch, active {
             if finishing {
                 do { _=try advanceAlternate() } catch { stop(safe(error));return }
@@ -465,7 +484,11 @@ import UIKit
                 continue
             }
             do {
-                if try advanceAlternate() { lastMicFrame=Date();lastNonzeroMic=Date();micRestarted=false }
+                _=try advanceAlternate()
+                if observedMicGraph != audio.captureGeneration {
+                    observedMicGraph=audio.captureGeneration
+                    lastMicFrame=Date();micRestarted=false;digitalSilence.reset()
+                }
                 if mode == .speaker && speakerParallel && !audio.splitValid { stop("独立音频路由已改变，已停止以免误播");return }
                 let data: [Data]
                 if isExternal {
@@ -494,7 +517,7 @@ import UIKit
                                         speaker:mode == .speaker && (!speakerAlternating || alternateChannel == 1),catchUp:catchUp,
                                         requireHeadphones:mode == .conversation || (speakerAlternating && alternateChannel == 0),preserveOutput:true,split:mode == .speaker && speakerParallel,preferEcho:false,alternate:speakerAlternating)
                         speakerEchoActive=audio.echoCancellationActive
-                        lastMicFrame=Date();lastNonzeroMic=Date();applyControls()
+                        lastMicFrame=Date();observedMicGraph=audio.captureGeneration;digitalSilence.reset();applyControls()
                     }
                 }
                 if isMedia { let t = media.player.currentTime().seconds; if t.isFinite { mediaPosition=t } }
@@ -525,17 +548,18 @@ import UIKit
                     }
                     for s in sessions.values { s.send(block, voiced: voiced) }
                 }
-                if gate { inputLevel=0; lastSignal=Date() }
+                if gate { digitalSilence.reset();inputLevel=0; lastSignal=Date() }
                 else if sampleCount > 0 {
                     inputLevel = min(1,sqrt(energy/Double(sampleCount))*4)
-                    if inputLevel > 0.003 { lastSignal = Date();lastNonzeroMic=Date() }
-                    // Some devices deliver silence rather than missing tap callbacks
-                    // when voice processing fails. Recover the raw capture once.
-                    if mode == .speaker && audio.echoCancellationActive && !receivedVoice && !micRestarted && Date().timeIntervalSince(lastNonzeroMic)>8 {
+                    if inputLevel > 0.003 { lastSignal = Date() }
+                    // Unlike receivedVoice, the watchdog follows the current
+                    // capture graph and remains armed after earlier good speech.
+                    if mode == .speaker && audio.echoCancellationActive && !micRestarted &&
+                        digitalSilence.observe(frames:sampleCount,hasNonzeroPCM:energy>0,intentionallyMuted:false) {
                         micRestarted=true
                         status="回声消除收音未检测到声音，切换至兼容麦克风"
-                        try audio.start(microphone:true,requireStereo:false,speaker:true,preserveOutput:true,preferEcho:false,alternate:speakerAlternating)
-                        speakerEchoActive=false;lastMicFrame=Date();lastNonzeroMic=Date();applyControls()
+                        try audio.start(microphone:true,requireStereo:false,speaker:!speakerAlternating || alternateChannel == 1,catchUp:catchUp,requireHeadphones:speakerAlternating && alternateChannel == 0,preserveOutput:true,split:speakerParallel,preferEcho:false,alternate:speakerAlternating)
+                        speakerEchoActive=false;lastMicFrame=Date();observedMicGraph=audio.captureGeneration;digitalSilence.reset();applyControls()
                     }
                 }
                 if !isMedia && !isExternal && !receivedVoice && Date().timeIntervalSince(lastSignal)>6 && !gate {
@@ -571,7 +595,7 @@ import UIKit
         let networkLines = sessions.keys.sorted().compactMap { channel -> String? in
             guard let s=sessions[channel] else { return nil }
             let target=channel == 0 ? "我的译文" : "对方译文"
-            return "\(target) 上行音频 \(s.sentBytes/32000) 秒 · 丢弃输入帧 \(s.droppedInputFrames) · 下行音频 \(s.returnedBytes/48000) 秒"
+            return "\(target)（\(sessionTargets[channel]?.label ?? "未知"), \(s.ready ? "已连接" : "连接中")）上行音频 \(s.sentBytes/32000) 秒 · 丢弃输入帧 \(s.droppedInputFrames) · 下行音频 \(s.returnedBytes/48000) 秒"
         }.joined(separator:"\n")
         let base=trace.report(channels:traceChannels,output:snapshot,
                              ioMs:Int(session.ioBufferDuration*1000),routeMs:Int(session.outputLatency*1000))
@@ -612,7 +636,7 @@ import UIKit
         finishing=true;finishStarted=Date();finishQuietSince=nil;finishResult=result;finishFailure=nil;finishRestart=restart
         rotation?.cancel();rotation=nil
         peerTask?.cancel();peerTask=nil
-        if peerConnecting { sessions.removeValue(forKey:1)?.stop();peerConnecting=false }
+        if peerConnecting { sessions.removeValue(forKey:1)?.stop();sessionTargets.removeValue(forKey:1);peerConnecting=false }
         let gated=gateSpeakerInput()
         let remaining=audio.stopCapture()
         for pcm in remaining {
@@ -665,7 +689,7 @@ import UIKit
         connectTask?.cancel(); connectTask = nil; tickTask?.cancel(); tickTask=nil
         rotation?.cancel(); rotation=nil; diagnosticTask?.cancel(); diagnosticTask=nil
         peerTask?.cancel();peerTask=nil;peerConnecting=false
-        for s in sessions.values { s.stop() }; sessions.removeAll()
+        for s in sessions.values { s.stop() }; sessions.removeAll();sessionTargets.removeAll()
         broadcast.stop(); broadcastReady=false; broadcastStarted=false; playbackRate=1
         media.pause(); audio.stop(); audio.output.selectPlaybackChannel(nil);alternateChannel=0;inputLevel = 0; speakerPlaybackMute=false;speakerEchoActive=false
         status=message

@@ -85,6 +85,19 @@ struct SplitRouteMap {
     }
 }
 
+// Only exact digital silence counts, not quiet but nonzero PCM. Each graph
+// gets one bounded recovery; deliberate echo gating must not accumulate silence.
+struct DigitalSilenceWatchdog {
+    private var zeroFrames = 0
+    mutating func reset() { zeroFrames=0 }
+    mutating func observe(frames:Int, hasNonzeroPCM:Bool, intentionallyMuted:Bool) -> Bool {
+        if intentionallyMuted || hasNonzeroPCM { reset(); return false }
+        guard frames>0 else { return false } // missing PCM has a separate watchdog
+        zeroFrames=min(128001,zeroFrames+frames)
+        return zeroFrames>128000 // 8 s at negotiated 16 kHz PCM
+    }
+}
+
 @MainActor final class AudioIO {
     let output = StereoQueue()
     private var engine = AVAudioEngine()
@@ -95,6 +108,7 @@ struct SplitRouteMap {
     private var mic: MicCapture?
     private var priorMicReport:String?
     private(set) var echoCancellationActive=false
+    private(set) var captureGeneration=UUID()
     private var splitSignature:String?
     private var splitMap:[Int32]?
     static var splitSupported:Bool { if #available(iOS 26.2, *) { return true };return false }
@@ -244,6 +258,7 @@ struct SplitRouteMap {
         }
         if requireHeadphones && !externalOutput { stop(clearOutput:!preserveOutput); throw LiveIssue.message("耳机输出路由失效") }
         if split && !splitValid { stop(clearOutput:true);throw LiveIssue.message("双路映射未通过校验，已停止以避免误播") }
+        if microphone && captureEnabled { captureGeneration=UUID() }
         output.allowRendering(true)
     }
     static func makeSource(output ring:StereoQueue, format:AVAudioFormat) -> AVAudioSourceNode {

@@ -3,6 +3,59 @@ import AVFoundation
 @testable import LiveTranslator
 
 final class ProtocolTests: XCTestCase {
+    func testDigitalSilenceAfterHealthySpeechAndGraphTransition() {
+        var watch=DigitalSilenceWatchdog()
+        XCTAssertFalse(watch.observe(frames:1600,hasNonzeroPCM:true,intentionallyMuted:false))
+        watch.reset() // audio graph changed
+        for _ in 0..<80 {
+            XCTAssertFalse(watch.observe(frames:1600,hasNonzeroPCM:false,intentionallyMuted:false))
+        }
+        XCTAssertTrue(watch.observe(frames:1600,hasNonzeroPCM:false,intentionallyMuted:false))
+        // Recovery resets the graph's health; no repeated trigger on startup.
+        watch.reset()
+        XCTAssertFalse(watch.observe(frames:1600,hasNonzeroPCM:false,intentionallyMuted:false))
+    }
+    func testDigitalSilenceWatchdogDiscardsGatedTimeAndQuietNonzeroPCM() {
+        var watch=DigitalSilenceWatchdog()
+        for _ in 0..<90 {
+            XCTAssertFalse(watch.observe(frames:1600,hasNonzeroPCM:false,intentionallyMuted:true))
+            XCTAssertFalse(watch.observe(frames:0,hasNonzeroPCM:false,intentionallyMuted:false))
+        }
+        for _ in 0..<90 {
+            XCTAssertFalse(watch.observe(frames:1600,hasNonzeroPCM:true,intentionallyMuted:false))
+        }
+        for _ in 0..<80 {
+            XCTAssertFalse(watch.observe(frames:1600,hasNonzeroPCM:false,intentionallyMuted:false))
+        }
+        XCTAssertFalse(watch.observe(frames:1600,hasNonzeroPCM:true,intentionallyMuted:false))
+        XCTAssertFalse(watch.observe(frames:1600,hasNonzeroPCM:false,intentionallyMuted:false))
+    }
+    func testSpeakerContinuousQuietNeverBlocksOrDropsVoicedPCM() {
+        let ring=StereoQueue()
+        ring.controls(l:1,r:1,swap:false,left:true,right:true,mono:true)
+        let quiet=Data(repeating:0,count:960)
+        let voiced=Data(repeating:0x03,count:960)
+        for _ in 0..<1800 { ring.enqueue(quiet,channel:0,suppressQuiet:true) }
+        XCTAssertEqual(ring.snapshot().queued,[0,0])
+        ring.enqueue(voiced,channel:1,suppressQuiet:true)
+        for _ in 0..<1800 { ring.enqueue(quiet,channel:1,suppressQuiet:true) }
+        XCTAssertEqual(ring.snapshot().queued,[0,5280])
+        XCTAssertEqual(ring.snapshot().dropped,[0,0])
+        XCTAssertEqual(AlternatingOutputPolicy.next(current:0,queued:ring.snapshot().queued,recentlyAudible:false,finishing:false),1)
+        ring.selectPlaybackChannel(1)
+        var rendered=[Float](repeating:0,count:5280)
+        rendered.withUnsafeMutableBufferPointer { ring.renderMono($0.baseAddress!,frames:5280) }
+        XCTAssertEqual(Array(rendered.prefix(480)),Array(repeating:Float(771)/32768,count:480))
+        XCTAssertTrue(rendered.dropFirst(480).allSatisfy{$0==0})
+        XCTAssertEqual(ring.snapshot().queued,[0,0])
+    }
+    @MainActor func testBothSpeakerRoutesStartBothDirectionsEvenWithOppositeDirectionPreference() {
+        for direction in Translator.Direction.allCases {
+            let targets=Translator.initialTargets(mode:.speaker,direction:direction,own:.chinese,manualPeer:.english,automatic:true,detected:nil)
+            XCTAssertEqual(targets.map{$0.0},[0,1])
+            XCTAssertEqual(targets.map{$0.1},[.chinese,.english])
+        }
+    }
     func testAlternatingOutputWaitsForActiveStreamAndTail() {
         XCTAssertEqual(AlternatingOutputPolicy.next(current:0,queued:[1,900],recentlyAudible:false,finishing:false),0)
         XCTAssertEqual(AlternatingOutputPolicy.next(current:0,queued:[0,900],recentlyAudible:true,finishing:false),0)
@@ -26,6 +79,19 @@ final class ProtocolTests: XCTestCase {
         ring.renderMono(&sample,frames:1)
         XCTAssertEqual(sample,Float(1000)/32768,accuracy:0.0001)
         XCTAssertEqual(ring.snapshot().queued,[0,0])
+    }
+    func testChangingPeerTargetDiscardsOnlyStalePublicQueue() {
+        let ring=StereoQueue()
+        ring.enqueue(Data([0xe8,0x03]),channel:0)
+        ring.enqueue(Data([0xd0,0x07]),channel:1)
+        ring.clear(channel:1)
+        XCTAssertEqual(ring.snapshot().queued,[1,0])
+        ring.enqueue(Data([0xb8,0x0b]),channel:1)
+        ring.selectPlaybackChannel(1)
+        var sample:Float=0
+        ring.renderMono(&sample,frames:1)
+        XCTAssertEqual(sample,Float(3000)/32768,accuracy:0.0001)
+        XCTAssertEqual(ring.snapshot().queued,[1,0])
     }
     func testSplitRouteMapNeverLeaksPrivateChannelToSpeaker() {
         XCTAssertEqual(SplitRouteMap.output([(true,false,2),(false,true,1)],total:3),[1,1,0])
@@ -78,14 +144,19 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(detector.observe(code:"en-US",text:"Good morning",own:.chinese))
         XCTAssertEqual(detector.locked,.japanese)
     }
-    @MainActor func testAutoPeerInitialRoutingDoesNotGuessTarget() {
+    @MainActor func testAutoPeerInitialRoutingSupportsUserSpeakingFirst() {
         let first=Translator.initialTargets(mode:.speaker,direction:.both,own:.chinese,manualPeer:.english,automatic:true,detected:nil)
-        XCTAssertEqual(first.map{$0.0},[0])
-        XCTAssertEqual(first.map{$0.1},[.chinese])
+        XCTAssertEqual(first.map{$0.0},[0,1])
+        XCTAssertEqual(first.map{$0.1},[.chinese,.english])
         let detected=Translator.initialTargets(mode:.speaker,direction:.both,own:.chinese,manualPeer:.english,automatic:true,detected:.japanese)
         XCTAssertEqual(detected.map{$0.1},[.chinese,.japanese])
         let rightOnly=Translator.initialTargets(mode:.conversation,direction:.right,own:.chinese,manualPeer:.english,automatic:true,detected:nil)
-        XCTAssertEqual(rightOnly.map{$0.0},[0])
+        XCTAssertEqual(rightOnly.map{$0.0},[0,1])
+        XCTAssertEqual(rightOnly.map{$0.1},[.chinese,.english])
+        let same=Translator.initialTargets(mode:.speaker,direction:.both,own:.english,manualPeer:.english,automatic:true,detected:nil)
+        XCTAssertEqual(same.map{$0.1},[.english,.chinese])
+        let leftOnly=Translator.initialTargets(mode:.conversation,direction:.left,own:.chinese,manualPeer:.english,automatic:true,detected:nil)
+        XCTAssertEqual(leftOnly.map{$0.0},[0])
         let manual=Translator.initialTargets(mode:.conversation,direction:.right,own:.chinese,manualPeer:.english,automatic:false,detected:nil)
         XCTAssertEqual(manual.map{$0.0},[1])
         XCTAssertEqual(manual.map{$0.1},[.english])

@@ -287,7 +287,8 @@ import UniformTypeIdentifiers
                         if model.mode.dialog {
                             Toggle("自动识别对方语言", isOn:$model.autoPeer).disabled(engaged)
                             if model.autoPeer {
-                                Text("开始后请对方先说一句，识别后锁定本次对话。反向连接就绪前，请先等待。").font(.caption)
+                                Picker("未识别前的对方语言", selection:$model.right) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
+                                Text("你可以先说话，暂时译为\(model.fallbackPeer.label)。识别到不同的对方语言后自动切换；若目标语言变化，切换期间的语音可能需要重说。").font(.caption)
                             } else {
                                 Picker("对方语言", selection:$model.right) { ForEach(Language.allCases) { Text($0.label).tag($0) } }.disabled(engaged)
                             }
