@@ -1,0 +1,127 @@
+name: iOS 0.3.2 speaker regression and test IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live-translator-ios-032
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and apply candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=Live-Translator-iOS-0.3.2-candidate.zip
+          echo "995f28a1414afc3779122eb74ca307fbbbbc7f2bf3cfa68cddcd29cb3476beeb  $archive" | shasum -a 256 -c
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          allowed=set(['ios/Sources/AudioEngine.swift','ios/Sources/MainView.swift','ios/Sources/StereoQueue.swift','ios/Sources/Translator.swift','ios/Tests/ProtocolTests.swift','ios/project.yml','docs/ios-0.3.2-test.md'])
+          with zipfile.ZipFile('Live-Translator-iOS-0.3.2-candidate.zip') as z:
+              assert set(z.namelist())==allowed and len(z.namelist())==len(allowed)
+              for n in allowed: Path(n).write_bytes(z.read(n))
+          PY
+          mkdir -p artifacts
+          git rev-parse HEAD > artifacts/build-input-commit.txt
+          find ios -type f | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done > artifacts/source-sha256.txt
+      - name: Select Xcode and generate project
+        working-directory: ios
+        run: |
+          set -eu
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+      - name: Run iOS simulator tests including real AVAudioEngine render
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          UDID="$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; v=[x for vs in d.values() for x in vs if x["isAvailable"] and x["name"].startswith("iPhone")]; print(next((x["udid"] for x in v if x["name"]=="iPhone 16 Pro"),v[0]["udid"]))')"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -configuration Debug -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath build-tests -resultBundlePath results.xcresult CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -only-testing:LiveTranslatorTests test | tee ../artifacts/simulator-tests.log
+          grep -q 'TEST SUCCEEDED' ../artifacts/simulator-tests.log
+      - name: Build and verify unsigned arm64 IPA
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          xcodebuild -project LiveTranslator.xcodeproj -scheme LiveTranslator -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build-ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO build | tee ../artifacts/device-build.log
+          APP=build-ios/Build/Products/Release-iphoneos/LiveTranslator.app
+          python3 - "$APP" <<'PY'
+          import sys,plistlib,subprocess
+          from pathlib import Path
+          p=Path(sys.argv[1]); info=plistlib.loads((p/'Info.plist').read_bytes())
+          assert info['CFBundleIdentifier']=='com.yanbinzou.livetranslator'
+          assert info['CFBundleShortVersionString']=='0.3.2' and info['CFBundleVersion']=='7'
+          assert info['MinimumOSVersion']=='15.6'
+          exts=list((p/'PlugIns').glob('*.appex')); assert len(exts)==1
+          ext=plistlib.loads((exts[0]/'Info.plist').read_bytes())
+          assert ext['CFBundleIdentifier']==info['CFBundleIdentifier']+'.broadcast'
+          assert ext['CFBundleShortVersionString']=='0.3.2' and ext['CFBundleVersion']=='7'
+          assert ext['NSExtension']['NSExtensionPointIdentifier']=='com.apple.broadcast-services-upload'
+          for obj, metadata in [(p,info),(exts[0],ext)]:
+              subprocess.run(['lipo',str(obj/metadata['CFBundleExecutable']),'-verify_arch','arm64'],check=True)
+          print('Verified iOS 15.6 arm64 app and broadcast extension')
+          PY
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry ../artifacts/Live-Translator-iOS-0.3.2-test-unsigned.ipa Payload
+          cp AppGroups.entitlements ../artifacts/
+          cp ../docs/ios-0.3.2-test.md ../artifacts/
+          (cd ../artifacts && shasum -a 256 *.ipa > SHA256SUMS.ios.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-032-verification
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-032-verification
+          path: artifacts
+      - name: Publish exactly the verified source
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=Live-Translator-iOS-0.3.2-candidate.zip
+          echo "995f28a1414afc3779122eb74ca307fbbbbc7f2bf3cfa68cddcd29cb3476beeb  $archive" | sha256sum -c
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          allowed=set(['ios/Sources/AudioEngine.swift','ios/Sources/MainView.swift','ios/Sources/StereoQueue.swift','ios/Sources/Translator.swift','ios/Tests/ProtocolTests.swift','ios/project.yml','docs/ios-0.3.2-test.md'])
+          with zipfile.ZipFile('Live-Translator-iOS-0.3.2-candidate.zip') as z:
+              assert set(z.namelist())==allowed and len(z.namelist())==len(allowed)
+              for n in allowed: Path(n).write_bytes(z.read(n))
+          PY
+          sha256sum -c artifacts/source-sha256.txt
+          (cd artifacts && sha256sum -c SHA256SUMS.ios.txt)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add ios/Sources/AudioEngine.swift ios/Sources/MainView.swift ios/Sources/StereoQueue.swift ios/Sources/Translator.swift ios/Tests/ProtocolTests.swift ios/project.yml docs/ios-0.3.2-test.md
+          git rm "$archive"
+          git commit -m 'iOS 0.3.2: fix first-speaker direction, bounded quiet PCM and capture recovery'
+          git push origin HEAD:main
+          git rev-parse HEAD > artifacts/source-commit.txt
+      - name: Release tested IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create ios-0.3.2-test artifacts/Live-Translator-iOS-0.3.2-test-unsigned.ipa artifacts/SHA256SUMS.ios.txt artifacts/simulator-tests.log artifacts/device-build.log artifacts/source-commit.txt artifacts/source-sha256.txt artifacts/AppGroups.entitlements artifacts/ios-0.3.2-test.md --target "$(cat artifacts/source-commit.txt)" --title 'iOS 0.3.2 speaker test' --prerelease --notes-file artifacts/ios-0.3.2-test.md
